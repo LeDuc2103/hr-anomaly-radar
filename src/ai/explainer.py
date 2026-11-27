@@ -7,6 +7,7 @@ GEMINI_API_KEY is not configured so local demos and Streamlit Cloud never fail.
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 import pandas as pd
@@ -95,10 +96,15 @@ def _get_secret(key: str, default: str = "") -> str:
         return default
 
 
+def _parse_gemini_version(model_name: str) -> float:
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", model_name)
+    return float(m.group(1)) if m else 0.0
+
+
 def list_available_gemini_models() -> list[str]:
-    """Dynamically discover generateContent-capable Gemini models available for the configured API key."""
+    """Dynamically discover generateContent-capable Gemini models sorted newest-version first (e.g. 4.x -> 3.x)."""
     api_key = _get_secret("GEMINI_API_KEY")
-    fallback_models = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"]
+    fallback_models = ["gemini-3.5-pro", "gemini-3.5-flash", "gemini-3.0-pro", "gemini-3.0-flash"]
     if not api_key:
         return fallback_models
 
@@ -112,26 +118,80 @@ def list_available_gemini_models() -> list[str]:
             actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
             if not name.startswith("gemini-"):
                 continue
-            if any(skip in name for skip in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics", "computer-use")):
+            if any(
+                skip in name
+                for skip in (
+                    "embedding",
+                    "aqa",
+                    "imagen",
+                    "veo",
+                    "tts",
+                    "audio",
+                    "robotics",
+                    "computer-use",
+                    "1.0",
+                    "1.5",
+                    "2.0",
+                )
+            ):
                 continue
             if actions and not any("generateContent" in str(a) for a in actions):
                 continue
             found.append(name)
 
         if found:
-            # Prioritize newest & Pro/Flash flagship models first
-            def _rank(m_name: str) -> tuple[int, int, str]:
-                is_pro = 0 if "pro" in m_name else (1 if "flash" in m_name and "lite" not in m_name else 2)
-                is_preview = 1 if ("preview" in m_name or "exp" in m_name) else 0
-                return (is_preview, is_pro, m_name)
+            unique = list(set(found))
+            # If Gemini 3.x or 4.x models are available, filter out legacy 2.5 models that 404 for new keys
+            newer = [x for x in unique if _parse_gemini_version(x) >= 3.0]
+            candidates = newer if newer else unique
 
-            # Sort descending by version string first, then prefer pro/flash
-            found = sorted(set(found), reverse=True)
-            found.sort(key=lambda x: (0 if "3" in x else (1 if "2.5" in x else 2), _rank(x)))
-            return found
+            def _sort_key(m_name: str) -> tuple[float, int, int, str]:
+                ver = _parse_gemini_version(m_name)
+                tier = 0 if "pro" in m_name else (1 if "flash" in m_name and "lite" not in m_name else 2)
+                is_preview = 1 if ("preview" in m_name or "exp" in m_name) else 0
+                return (-ver, is_preview, tier, m_name)
+
+            candidates.sort(key=_sort_key)
+            return candidates
     except Exception:
         pass
     return fallback_models
+
+
+def call_gemini_text(prompt: str, preferred_model: str | None = None) -> tuple[str, str]:
+    """Call Gemini generate_content with automatic 404/retired-model fallback to newest live models."""
+    api_key = _get_secret("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("No GEMINI_API_KEY configured")
+
+    from google import genai
+
+    client = genai.Client(api_key=api_key)
+    live_models = list_available_gemini_models()
+    candidates: list[str] = []
+    if preferred_model:
+        candidates.append(preferred_model.strip())
+    for m in live_models:
+        if m not in candidates:
+            candidates.append(m)
+
+    last_err: Exception | None = None
+    for model_name in candidates[:5]:
+        try:
+            resp = client.models.generate_content(model=model_name, contents=prompt)
+            text = (resp.text or "").strip()
+            if text:
+                return text, model_name
+        except Exception as exc:
+            last_err = exc
+            err_str = str(exc)
+            # Only retry another model on 404 / retired / not-found; otherwise surface error immediately
+            if "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("Gemini returned empty response")
 
 
 def generate_executive_brief(
@@ -142,8 +202,7 @@ def generate_executive_brief(
     """Return (markdown_brief, source_mode) where source_mode is 'Gemini API' or 'Deterministic Fallback'."""
     ctx = _build_context(anomalies, scope_label)
     api_key = _get_secret("GEMINI_API_KEY")
-    default_m = _get_secret("GEMINI_MODEL") or (list_available_gemini_models()[0] if api_key else "gemini-2.5-pro")
-    model_name = (model_override or default_m).strip()
+    model_name = (model_override or _get_secret("GEMINI_MODEL") or "").strip() or None
 
     if not api_key:
         return _fallback_brief(ctx), "Deterministic Fallback (set GEMINI_API_KEY to enable live Gemini)"
@@ -158,17 +217,10 @@ def generate_executive_brief(
     )
 
     try:
-        from google import genai
-
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(model=model_name, contents=prompt)
-        text = (response.text or "").strip()
-        if text:
-            return text, f"Gemini API ({model_name})"
+        text, used_model = call_gemini_text(prompt, preferred_model=model_name)
+        return text, f"Gemini API ({used_model})"
     except Exception as exc:  # pragma: no cover - graceful degradation
         return (
             _fallback_brief(ctx) + f"\n\n> *Note: Live Gemini call fell back due to: `{exc}`*",
             "Fallback (Gemini unavailable)",
         )
-
-    return _fallback_brief(ctx), "Deterministic Fallback"

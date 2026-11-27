@@ -8,7 +8,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-from src.ai.explainer import _get_secret, list_available_gemini_models
+from src.ai.explainer import _get_secret, call_gemini_text
 from src.config import GOLD_DIR, SILVER_DIR
 
 FORBIDDEN_SQL_PATTERN = re.compile(
@@ -130,8 +130,7 @@ def generate_sql_from_question(
 ) -> tuple[str, str]:
     """Generate a senior-grade, validated DuckDB SELECT query with 1-shot SQL self-correction."""
     api_key = _get_secret("GEMINI_API_KEY")
-    default_m = _get_secret("GEMINI_MODEL") or (list_available_gemini_models()[0] if api_key else "gemini-2.5-pro")
-    model_name = (model_override or default_m).strip()
+    preferred = (model_override or _get_secret("GEMINI_MODEL") or "").strip() or None
 
     if api_key:
         system_rules = (
@@ -169,31 +168,25 @@ def generate_sql_from_question(
             "LIMIT 10\n"
         )
         try:
-            from google import genai
-
-            client = genai.Client(api_key=api_key)
             prompt = f"{system_rules}\nUser question: {question}\nSQL:"
-            resp = client.models.generate_content(model=model_name, contents=prompt)
-            raw_sql = (resp.text or "").strip()
-            if raw_sql:
-                safe_sql = validate_read_only_sql(raw_sql)
-                # Dry-run self-correction: if DuckDB errors on syntax/column, ask Gemini to fix once
-                try:
-                    run_safe_sql(safe_sql, gold_dir=gold_dir, silver_dir=silver_dir)
-                    return safe_sql, f"Gemini Pro Text-to-SQL ({model_name})"
-                except Exception as db_err:
-                    fix_prompt = (
-                        f"{system_rules}\nUser question: {question}\n"
-                        f"Your previous SQL failed in DuckDB with error:\n{db_err}\n\n"
-                        f"Failed SQL:\n{safe_sql}\n\nReturn ONLY the corrected raw DuckDB SQL:"
-                    )
-                    resp2 = client.models.generate_content(model=model_name, contents=fix_prompt)
-                    fixed_sql = validate_read_only_sql((resp2.text or "").strip())
-                    return fixed_sql, f"Gemini Pro Text-to-SQL ({model_name} • self-corrected)"
+            raw_sql, used_model = call_gemini_text(prompt, preferred_model=preferred)
+            safe_sql = validate_read_only_sql(raw_sql)
+            # Dry-run self-correction: if DuckDB errors on syntax/column, ask Gemini to fix once
+            try:
+                run_safe_sql(safe_sql, gold_dir=gold_dir, silver_dir=silver_dir)
+                return safe_sql, f"Gemini Pro Text-to-SQL ({used_model})"
+            except Exception as db_err:
+                fix_prompt = (
+                    f"{system_rules}\nUser question: {question}\n"
+                    f"Your previous SQL failed in DuckDB with error:\n{db_err}\n\n"
+                    f"Failed SQL:\n{safe_sql}\n\nReturn ONLY the corrected raw DuckDB SQL:"
+                )
+                fixed_raw, used_model2 = call_gemini_text(fix_prompt, preferred_model=used_model)
+                fixed_sql = validate_read_only_sql(fixed_raw)
+                return fixed_sql, f"Gemini Pro Text-to-SQL ({used_model2} • self-corrected)"
         except Exception as exc:
             fallback_sql = validate_read_only_sql(_intent_fallback_sql(question))
-            short_err = str(exc).splitlines()[0][:160]
-            return fallback_sql, f"Fallback — Gemini ({model_name}) error: {short_err}"
+            return fallback_sql, f"Fallback — Gemini error: {str(exc)[:300]}"
 
     fallback_sql = validate_read_only_sql(_intent_fallback_sql(question))
     return fallback_sql, "Smart Intent Router (Fallback — no GEMINI_API_KEY configured)"
