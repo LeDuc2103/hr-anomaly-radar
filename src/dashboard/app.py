@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.ai.explainer import _get_secret, generate_executive_brief
+from src.ai.explainer import _get_secret, generate_executive_brief, list_available_gemini_models
 from src.ai.text_to_sql import SAMPLE_QUESTIONS, generate_sql_from_question, run_safe_sql
 from src.config import GOLD_DIR, SILVER_DIR
 from src.etl.pipeline import (
@@ -38,6 +38,11 @@ st.set_page_config(
     page_icon="🛡️",
     layout="wide",
 )
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_live_models() -> list[str]:
+    return list_available_gemini_models()
 
 
 @st.cache_data(show_spinner=False)
@@ -111,11 +116,10 @@ def main() -> None:
     st.sidebar.subheader("🤖 AI Engine Settings")
     has_key = bool(_get_secret("GEMINI_API_KEY"))
     st.sidebar.caption("Gemini API Key: **Connected**" if has_key else "Gemini API Key: **Not set (Fallback)**")
-    model_options = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"]
-    default_model = _get_secret("GEMINI_MODEL", "gemini-2.5-flash")
-    if default_model not in model_options:
-        model_options.insert(0, default_model)
-    selected_model = st.sidebar.selectbox("Gemini Model", model_options, index=model_options.index(default_model))
+    model_options = get_live_models()
+    secret_model = _get_secret("GEMINI_MODEL")
+    default_idx = model_options.index(secret_model) if secret_model in model_options else 0
+    selected_model = st.sidebar.selectbox("Gemini Model (Live Discovery)", model_options, index=default_idx)
 
     st.sidebar.divider()
     st.sidebar.subheader("Export & Actions")

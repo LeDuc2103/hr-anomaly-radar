@@ -95,6 +95,45 @@ def _get_secret(key: str, default: str = "") -> str:
         return default
 
 
+def list_available_gemini_models() -> list[str]:
+    """Dynamically discover generateContent-capable Gemini models available for the configured API key."""
+    api_key = _get_secret("GEMINI_API_KEY")
+    fallback_models = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"]
+    if not api_key:
+        return fallback_models
+
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+        found: list[str] = []
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").replace("models/", "")
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if not name.startswith("gemini-"):
+                continue
+            if any(skip in name for skip in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics", "computer-use")):
+                continue
+            if actions and not any("generateContent" in str(a) for a in actions):
+                continue
+            found.append(name)
+
+        if found:
+            # Prioritize newest & Pro/Flash flagship models first
+            def _rank(m_name: str) -> tuple[int, int, str]:
+                is_pro = 0 if "pro" in m_name else (1 if "flash" in m_name and "lite" not in m_name else 2)
+                is_preview = 1 if ("preview" in m_name or "exp" in m_name) else 0
+                return (is_preview, is_pro, m_name)
+
+            # Sort descending by version string first, then prefer pro/flash
+            found = sorted(set(found), reverse=True)
+            found.sort(key=lambda x: (0 if "3" in x else (1 if "2.5" in x else 2), _rank(x)))
+            return found
+    except Exception:
+        pass
+    return fallback_models
+
+
 def generate_executive_brief(
     anomalies: pd.DataFrame,
     scope_label: str = "All Departments",
@@ -103,7 +142,8 @@ def generate_executive_brief(
     """Return (markdown_brief, source_mode) where source_mode is 'Gemini API' or 'Deterministic Fallback'."""
     ctx = _build_context(anomalies, scope_label)
     api_key = _get_secret("GEMINI_API_KEY")
-    model_name = (model_override or _get_secret("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
+    default_m = _get_secret("GEMINI_MODEL") or (list_available_gemini_models()[0] if api_key else "gemini-2.5-pro")
+    model_name = (model_override or default_m).strip()
 
     if not api_key:
         return _fallback_brief(ctx), "Deterministic Fallback (set GEMINI_API_KEY to enable live Gemini)"

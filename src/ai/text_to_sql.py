@@ -8,7 +8,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-from src.ai.explainer import _get_secret
+from src.ai.explainer import _get_secret, list_available_gemini_models
 from src.config import GOLD_DIR, SILVER_DIR
 
 FORBIDDEN_SQL_PATTERN = re.compile(
@@ -125,31 +125,74 @@ def _intent_fallback_sql(question: str) -> str:
 def generate_sql_from_question(
     question: str,
     model_override: str | None = None,
+    gold_dir: Path | None = None,
+    silver_dir: Path | None = None,
 ) -> tuple[str, str]:
-    """Generate a safe DuckDB SELECT query from a natural-language question (EN or VI)."""
+    """Generate a senior-grade, validated DuckDB SELECT query with 1-shot SQL self-correction."""
     api_key = _get_secret("GEMINI_API_KEY")
-    model_name = (model_override or _get_secret("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
+    default_m = _get_secret("GEMINI_MODEL") or (list_available_gemini_models()[0] if api_key else "gemini-2.5-pro")
+    model_name = (model_override or default_m).strip()
 
     if api_key:
-        prompt = (
-            "You are an expert DuckDB SQL Analyst. Convert the user's question (English or Vietnamese) "
-            "into a SINGLE read-only DuckDB SELECT query using ONLY the views below. "
-            "Return ONLY raw SQL without explanation or markdown.\n\n"
+        system_rules = (
+            "You are a Principal Data Engineer & DuckDB SQL Expert.\n"
+            "Convert the user's question (Vietnamese or English) into ONE clean, production-grade, read-only DuckDB SQL query.\n"
+            "Rules:\n"
+            "- Use CTEs (WITH ...), Window Functions (RANK()/ROW_NUMBER()/SUM() OVER), and ROUND(..., 2) when appropriate.\n"
+            "- If the user asks a multi-part question (e.g. 'which department has the most OT employees AND top 10 highest-OT employees with employee_id'), "
+            "combine both insights cleanly in one result set using CTEs (e.g. rank departments, filter or join top department stats alongside top 10 employee_id rows).\n"
+            "- Use ONLY the exact view and column names listed below.\n"
+            "- Return ONLY raw executable SQL (no markdown fences, no commentary).\n\n"
             f"{SCHEMA_DESCRIPTION}\n\n"
-            f"User question: {question}"
+            "Example (multi-part):\n"
+            "Question: phòng ban nào nhiều người OT nhất và top 10 nhân viên OT cao nhất lấy employee_id\n"
+            "SQL:\n"
+            "WITH dept_ot AS (\n"
+            "    SELECT department, COUNT(DISTINCT CASE WHEN ot_hours > 0 THEN employee_id END) AS ot_employee_count,\n"
+            "           ROUND(SUM(ot_hours), 1) AS dept_total_ot\n"
+            "    FROM gold_daily_kpi\n"
+            "    GROUP BY department\n"
+            "),\n"
+            "top_dept AS (\n"
+            "    SELECT department, ot_employee_count, dept_total_ot\n"
+            "    FROM dept_ot\n"
+            "    ORDER BY ot_employee_count DESC, dept_total_ot DESC\n"
+            "    LIMIT 1\n"
+            ")\n"
+            "SELECT k.employee_id, k.full_name, k.department,\n"
+            "       t.department AS top_ot_department, t.ot_employee_count AS top_dept_ot_employees,\n"
+            "       ROUND(SUM(k.ot_hours), 2) AS total_ot_hours\n"
+            "FROM gold_daily_kpi k\n"
+            "CROSS JOIN top_dept t\n"
+            "GROUP BY k.employee_id, k.full_name, k.department, t.department, t.ot_employee_count\n"
+            "ORDER BY total_ot_hours DESC\n"
+            "LIMIT 10\n"
         )
         try:
             from google import genai
 
             client = genai.Client(api_key=api_key)
+            prompt = f"{system_rules}\nUser question: {question}\nSQL:"
             resp = client.models.generate_content(model=model_name, contents=prompt)
             raw_sql = (resp.text or "").strip()
             if raw_sql:
                 safe_sql = validate_read_only_sql(raw_sql)
-                return safe_sql, f"Gemini Text-to-SQL ({model_name})"
+                # Dry-run self-correction: if DuckDB errors on syntax/column, ask Gemini to fix once
+                try:
+                    run_safe_sql(safe_sql, gold_dir=gold_dir, silver_dir=silver_dir)
+                    return safe_sql, f"Gemini Pro Text-to-SQL ({model_name})"
+                except Exception as db_err:
+                    fix_prompt = (
+                        f"{system_rules}\nUser question: {question}\n"
+                        f"Your previous SQL failed in DuckDB with error:\n{db_err}\n\n"
+                        f"Failed SQL:\n{safe_sql}\n\nReturn ONLY the corrected raw DuckDB SQL:"
+                    )
+                    resp2 = client.models.generate_content(model=model_name, contents=fix_prompt)
+                    fixed_sql = validate_read_only_sql((resp2.text or "").strip())
+                    return fixed_sql, f"Gemini Pro Text-to-SQL ({model_name} • self-corrected)"
         except Exception as exc:
             fallback_sql = validate_read_only_sql(_intent_fallback_sql(question))
-            short_err = str(exc).splitlines()[0][:140]
+            short_err = str(exc).splitlines()[0][:160]
             return fallback_sql, f"Fallback — Gemini ({model_name}) error: {short_err}"
 
     fallback_sql = validate_read_only_sql(_intent_fallback_sql(question))
