@@ -406,7 +406,7 @@ def main() -> None:
         if "sql_engine" in st.session_state:
             st.caption(f"Generator: **{st.session_state['sql_engine']}**")
 
-        sql_text = st.text_area("Editable DuckDB SQL (Read-Only Guardrail Active):", value=default_sql, height=130)
+        sql_text = st.text_area("Editable DuckDB SQL (Read-Only Guardrail Active):", value=default_sql, height=220)
 
         if st.button("▶️ Execute Safe SQL"):
             try:

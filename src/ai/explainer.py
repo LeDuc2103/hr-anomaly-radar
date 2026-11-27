@@ -145,11 +145,17 @@ def list_available_gemini_models() -> list[str]:
             newer = [x for x in unique if _parse_gemini_version(x) >= 3.0]
             candidates = newer if newer else unique
 
-            def _sort_key(m_name: str) -> tuple[float, int, int, str]:
+            def _sort_key(m_name: str) -> tuple[int, float, int, str]:
                 ver = _parse_gemini_version(m_name)
-                tier = 0 if "pro" in m_name else (1 if "flash" in m_name and "lite" not in m_name else 2)
+                # Prefer Flash models first (free-tier friendly), then Flash-Lite, then Pro/flagship
+                if "flash" in m_name and "lite" not in m_name:
+                    tier = 0
+                elif "flash" in m_name:
+                    tier = 1
+                else:
+                    tier = 2
                 is_preview = 1 if ("preview" in m_name or "exp" in m_name) else 0
-                return (-ver, is_preview, tier, m_name)
+                return (tier, -ver, is_preview, m_name)
 
             candidates.sort(key=_sort_key)
             return candidates
@@ -159,7 +165,7 @@ def list_available_gemini_models() -> list[str]:
 
 
 def call_gemini_text(prompt: str, preferred_model: str | None = None) -> tuple[str, str]:
-    """Call Gemini generate_content with automatic 404/retired-model fallback to newest live models."""
+    """Call Gemini generate_content with automatic 404/429 fallback across available live models."""
     api_key = _get_secret("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("No GEMINI_API_KEY configured")
@@ -176,7 +182,7 @@ def call_gemini_text(prompt: str, preferred_model: str | None = None) -> tuple[s
             candidates.append(m)
 
     last_err: Exception | None = None
-    for model_name in candidates[:5]:
+    for model_name in candidates[:8]:
         try:
             resp = client.models.generate_content(model=model_name, contents=prompt)
             text = (resp.text or "").strip()
@@ -185,8 +191,8 @@ def call_gemini_text(prompt: str, preferred_model: str | None = None) -> tuple[s
         except Exception as exc:
             last_err = exc
             err_str = str(exc)
-            # Only retry another model on 404 / retired / not-found; otherwise surface error immediately
-            if "404" in err_str or "NOT_FOUND" in err_str or "no longer available" in err_str:
+            # Retry next available model on 404 (retired) or 429 (quota/free-tier limit on flagship models)
+            if any(code in err_str for code in ("404", "NOT_FOUND", "no longer available", "429", "RESOURCE_EXHAUSTED")):
                 continue
             raise
     if last_err is not None:

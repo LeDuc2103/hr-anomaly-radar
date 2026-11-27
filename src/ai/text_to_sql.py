@@ -17,22 +17,27 @@ FORBIDDEN_SQL_PATTERN = re.compile(
 )
 
 SCHEMA_DESCRIPTION = """
-Available DuckDB read-only views (from Gold & Silver Parquet marts):
+Available DuckDB read-only views (from Gold & Silver Parquet marts) & Join Keys:
 1. gold_anomalies(alert_id, employee_id, full_name, department, home_site, work_date, year_month, anomaly_type, severity, risk_score, ml_score, impact_vnd, evidence)
 2. gold_daily_kpi(employee_id, full_name, department, home_site, work_date, year_month, day_of_week, first_in, last_out, punch_count, distinct_sites, is_missing_punch, has_impossible_punch, late_minutes, worked_hours, ot_hours, worked_day, emp_avg_ot, emp_std_ot, emp_avg_late, emp_severe_late_days, ot_zscore)
 3. gold_monthly_payroll_audit(employee_id, full_name, department, home_site, year_month, base_salary_vnd, calc_work_days, calc_ot_hours, calc_late_minutes, missing_punch_days, impossible_punch_days, reported_work_days, reported_ot_hours, calc_expected_ot_pay_vnd, paid_ot_pay_vnd, calc_expected_gross_vnd, paid_gross_vnd, payroll_variance_vnd, payroll_variance_pct)
 4. dim_employee_scd2(employee_id, full_name, department, home_site, base_salary_vnd, hourly_rate_vnd, effective_from, effective_to, is_current, version_num, change_reason)
 5. gold_data_quality_summary(total_raw_logs, quarantined_rows, duplicate_rows_removed, clean_valid_logs, clean_rate_pct, total_daily_records, total_payroll_records)
 6. silver_quarantine_logs(log_id, employee_id, punch_time, punch_type, site, device_id, reject_reason)
+
+Relationships / Join Keys:
+- dim_employee_scd2.employee_id = gold_daily_kpi.employee_id = gold_monthly_payroll_audit.employee_id = gold_anomalies.employee_id (filter dim_employee_scd2.is_current = TRUE when joining current salary/dept to avoid duplicating rows!)
+- gold_daily_kpi.(employee_id, year_month) joins to gold_monthly_payroll_audit.(employee_id, year_month)
+- gold_anomalies.(employee_id, work_date) joins to gold_daily_kpi.(employee_id, work_date)
 """
 
 SAMPLE_QUESTIONS: list[str] = [
-    "Top 10 employees with highest total payroll variance (VND)",
-    "Total OT hours and average late minutes by department",
-    "Count of anomalies by department and anomaly type",
-    "Monthly payroll variance trend across all months",
-    "Top 10 employees with impossible punch (buddy punching) alerts",
-    "Show SCD Type 2 employee history with multiple versions",
+    "Rank Top 3 highest-OT employees per department (JOIN SCD2 salary + anomaly count)",
+    "Employees whose OT exceeds their department average by >50% AND have payroll variance",
+    "Month-over-Month (MoM) OT cost & payroll variance growth using LAG() window function",
+    "Cross-table Risk Matrix: JOIN Daily KPI, Payroll Audit & Anomalies by department",
+    "Repeat Offenders: Employees flagged for >=2 distinct anomaly types + total VND impact",
+    "SCD Type 2 Audit: Compare current salary vs historical payroll variance per employee",
 ]
 
 
@@ -63,61 +68,181 @@ def validate_read_only_sql(sql: str) -> str:
 
 
 def _intent_fallback_sql(question: str) -> str:
+    """Senior-grade multi-table JOIN / CTE / Window Function SQL templates when LLM quota is unavailable."""
     q = question.lower()
+    if any(k in q for k in ["repeat", "distinct anomaly", "nhiều loại lỗi", "tái phạm"]):
+        return (
+            "WITH emp_alerts AS (\n"
+            "    SELECT employee_id, COUNT(*) AS total_alerts,\n"
+            "           COUNT(DISTINCT anomaly_type) AS distinct_anomaly_types,\n"
+            "           STRING_AGG(DISTINCT anomaly_type, ', ') AS anomaly_types,\n"
+            "           ROUND(MAX(risk_score), 1) AS max_risk_score\n"
+            "    FROM gold_anomalies\n"
+            "    GROUP BY employee_id\n"
+            "    HAVING COUNT(DISTINCT anomaly_type) >= 2\n"
+            "),\n"
+            "emp_payroll AS (\n"
+            "    SELECT employee_id, ROUND(SUM(payroll_variance_vnd), 0) AS total_variance_vnd,\n"
+            "           ROUND(SUM(calc_ot_hours), 1) AS total_ot_hours\n"
+            "    FROM gold_monthly_payroll_audit\n"
+            "    GROUP BY employee_id\n"
+            ")\n"
+            "SELECT e.employee_id, e.full_name, e.department, e.base_salary_vnd,\n"
+            "       a.distinct_anomaly_types, a.total_alerts, a.max_risk_score,\n"
+            "       COALESCE(p.total_ot_hours, 0) AS total_ot_hours,\n"
+            "       COALESCE(p.total_variance_vnd, 0) AS total_variance_vnd,\n"
+            "       a.anomaly_types\n"
+            "FROM emp_alerts a\n"
+            "INNER JOIN dim_employee_scd2 e ON a.employee_id = e.employee_id AND e.is_current = TRUE\n"
+            "LEFT JOIN emp_payroll p ON a.employee_id = p.employee_id\n"
+            "ORDER BY a.distinct_anomaly_types DESC, total_variance_vnd DESC, a.total_alerts DESC\n"
+            "LIMIT 20"
+        )
+    if any(k in q for k in ["mom", "growth", "lag", "tăng trưởng", "so với tháng trước", "monthly", "theo tháng"]):
+        return (
+            "WITH monthly_agg AS (\n"
+            "    SELECT p.year_month,\n"
+            "           ROUND(SUM(p.paid_ot_pay_vnd) / 1e6, 2) AS ot_cost_m_vnd,\n"
+            "           ROUND(SUM(p.payroll_variance_vnd) / 1e6, 2) AS variance_m_vnd,\n"
+            "           COUNT(DISTINCT a.alert_id) AS anomaly_count\n"
+            "    FROM gold_monthly_payroll_audit p\n"
+            "    LEFT JOIN gold_anomalies a ON p.employee_id = a.employee_id AND p.year_month = a.year_month\n"
+            "    GROUP BY p.year_month\n"
+            ")\n"
+            "SELECT year_month, ot_cost_m_vnd,\n"
+            "       LAG(ot_cost_m_vnd) OVER (ORDER BY year_month) AS prev_month_ot_m,\n"
+            "       ROUND(100.0 * (ot_cost_m_vnd - LAG(ot_cost_m_vnd) OVER (ORDER BY year_month))\n"
+            "             / NULLIF(LAG(ot_cost_m_vnd) OVER (ORDER BY year_month), 0), 2) AS ot_mom_growth_pct,\n"
+            "       variance_m_vnd, anomaly_count\n"
+            "FROM monthly_agg\n"
+            "ORDER BY year_month"
+        )
+    if any(k in q for k in ["exceed", "average", "50%", "vượt trung bình", "above avg"]):
+        return (
+            "WITH emp_ot AS (\n"
+            "    SELECT employee_id, full_name, department, ROUND(SUM(ot_hours), 2) AS emp_total_ot\n"
+            "    FROM gold_daily_kpi\n"
+            "    GROUP BY employee_id, full_name, department\n"
+            "),\n"
+            "dept_benchmark AS (\n"
+            "    SELECT department, ROUND(AVG(emp_total_ot), 2) AS dept_avg_ot\n"
+            "    FROM emp_ot\n"
+            "    GROUP BY department\n"
+            "),\n"
+            "emp_var AS (\n"
+            "    SELECT employee_id, ROUND(SUM(payroll_variance_vnd), 0) AS total_variance_vnd\n"
+            "    FROM gold_monthly_payroll_audit\n"
+            "    GROUP BY employee_id\n"
+            ")\n"
+            "SELECT o.employee_id, o.full_name, o.department, o.emp_total_ot, b.dept_avg_ot,\n"
+            "       ROUND(100.0 * (o.emp_total_ot - b.dept_avg_ot) / NULLIF(b.dept_avg_ot, 0), 1) AS pct_above_dept_avg,\n"
+            "       v.total_variance_vnd\n"
+            "FROM emp_ot o\n"
+            "INNER JOIN dept_benchmark b ON o.department = b.department\n"
+            "INNER JOIN emp_var v ON o.employee_id = v.employee_id\n"
+            "WHERE o.emp_total_ot > b.dept_avg_ot * 1.5\n"
+            "  AND ABS(v.total_variance_vnd) >= 1000000\n"
+            "ORDER BY pct_above_dept_avg DESC\n"
+            "LIMIT 20"
+        )
     if any(k in q for k in ["scd", "version", "history", "lịch sử", "thăng chức"]):
         return (
-            "SELECT employee_id, full_name, department, base_salary_vnd, effective_from, effective_to, is_current, version_num, change_reason\n"
-            "FROM dim_employee_scd2\n"
-            "ORDER BY version_num DESC, employee_id\n"
+            "WITH pay_summary AS (\n"
+            "    SELECT employee_id, COUNT(*) AS payroll_months,\n"
+            "           ROUND(SUM(payroll_variance_vnd), 0) AS total_variance_vnd\n"
+            "    FROM gold_monthly_payroll_audit\n"
+            "    GROUP BY employee_id\n"
+            ")\n"
+            "SELECT s.employee_id, s.full_name, s.department, s.base_salary_vnd,\n"
+            "       s.version_num, s.effective_from, s.effective_to, s.is_current, s.change_reason,\n"
+            "       COALESCE(p.payroll_months, 0) AS payroll_months,\n"
+            "       COALESCE(p.total_variance_vnd, 0) AS total_variance_vnd\n"
+            "FROM dim_employee_scd2 s\n"
+            "LEFT JOIN pay_summary p ON s.employee_id = p.employee_id\n"
+            "ORDER BY s.version_num DESC, ABS(COALESCE(p.total_variance_vnd, 0)) DESC\n"
             "LIMIT 30"
         )
-    if any(k in q for k in ["impossible", "quẹt hộ", "buddy", "2 cổng", "hai cổng"]):
+    if any(k in q for k in ["matrix", "risk matrix", "cross-table", "tổng hợp phòng", "ma trận"]):
         return (
-            "SELECT employee_id, full_name, department, COUNT(*) AS impossible_alerts, ROUND(AVG(risk_score), 1) AS avg_risk\n"
-            "FROM gold_anomalies\n"
-            "WHERE anomaly_type = 'impossible_punch'\n"
-            "GROUP BY employee_id, full_name, department\n"
-            "ORDER BY impossible_alerts DESC, avg_risk DESC\n"
-            "LIMIT 10"
+            "WITH att AS (\n"
+            "    SELECT department, COUNT(DISTINCT employee_id) AS headcount,\n"
+            "           ROUND(SUM(ot_hours), 1) AS total_ot_hours, ROUND(AVG(late_minutes), 2) AS avg_late_min\n"
+            "    FROM gold_daily_kpi\n"
+            "    GROUP BY department\n"
+            "),\n"
+            "pay AS (\n"
+            "    SELECT department, ROUND(SUM(paid_gross_vnd) / 1e6, 2) AS paid_gross_m,\n"
+            "           ROUND(SUM(payroll_variance_vnd) / 1e6, 2) AS variance_m\n"
+            "    FROM gold_monthly_payroll_audit\n"
+            "    GROUP BY department\n"
+            "),\n"
+            "al AS (\n"
+            "    SELECT department, COUNT(*) AS total_alerts,\n"
+            "           SUM(CASE WHEN severity = 'Critical' THEN 1 ELSE 0 END) AS critical_alerts\n"
+            "    FROM gold_anomalies\n"
+            "    GROUP BY department\n"
+            ")\n"
+            "SELECT a.department, a.headcount, a.total_ot_hours, a.avg_late_min,\n"
+            "       p.paid_gross_m, p.variance_m, COALESCE(al.total_alerts, 0) AS total_alerts,\n"
+            "       COALESCE(al.critical_alerts, 0) AS critical_alerts,\n"
+            "       ROUND(100.0 * COALESCE(al.critical_alerts, 0) / NULLIF(a.headcount, 0), 1) AS critical_per_100_emp\n"
+            "FROM att a\n"
+            "INNER JOIN pay p ON a.department = p.department\n"
+            "LEFT JOIN al ON a.department = al.department\n"
+            "ORDER BY p.variance_m DESC"
         )
-    if any(k in q for k in ["trend", "monthly", "theo tháng", "hàng tháng", "tháng"]):
+    if any(k in q for k in ["ot", "overtime", "tăng ca", "rank", "top 3", "cao nhất"]):
         return (
-            "SELECT year_month, COUNT(*) AS payroll_rows, ROUND(SUM(paid_gross_vnd) / 1e6, 2) AS paid_gross_m_vnd, "
-            "ROUND(SUM(payroll_variance_vnd) / 1e6, 2) AS variance_m_vnd\n"
-            "FROM gold_monthly_payroll_audit\n"
-            "GROUP BY year_month\n"
-            "ORDER BY year_month"
+            "WITH emp_ot AS (\n"
+            "    SELECT k.employee_id, k.full_name, k.department,\n"
+            "           ROUND(SUM(k.ot_hours), 2) AS total_ot_hours,\n"
+            "           ROUND(MAX(k.ot_zscore), 2) AS max_ot_zscore\n"
+            "    FROM gold_daily_kpi k\n"
+            "    GROUP BY k.employee_id, k.full_name, k.department\n"
+            "),\n"
+            "ranked AS (\n"
+            "    SELECT o.*, s.base_salary_vnd,\n"
+            "           DENSE_RANK() OVER (PARTITION BY o.department ORDER BY o.total_ot_hours DESC) AS dept_ot_rank,\n"
+            "           (SELECT COUNT(*) FROM gold_anomalies a WHERE a.employee_id = o.employee_id) AS anomaly_count\n"
+            "    FROM emp_ot o\n"
+            "    INNER JOIN dim_employee_scd2 s ON o.employee_id = s.employee_id AND s.is_current = TRUE\n"
+            ")\n"
+            "SELECT department, dept_ot_rank, employee_id, full_name, base_salary_vnd,\n"
+            "       total_ot_hours, max_ot_zscore, anomaly_count\n"
+            "FROM ranked\n"
+            "WHERE dept_ot_rank <= 3\n"
+            "ORDER BY department, dept_ot_rank\n"
+            "LIMIT 30"
         )
     if any(k in q for k in ["variance", "lệch lương", "payroll", "lương", "chênh lệch"]):
         return (
-            "SELECT employee_id, full_name, department, COUNT(*) AS months_flagged, "
-            "ROUND(SUM(payroll_variance_vnd), 0) AS total_variance_vnd\n"
-            "FROM gold_monthly_payroll_audit\n"
-            "WHERE ABS(payroll_variance_vnd) >= 1000000\n"
-            "GROUP BY employee_id, full_name, department\n"
-            "ORDER BY total_variance_vnd DESC\n"
-            "LIMIT 10"
-        )
-    if any(k in q for k in ["ot", "overtime", "tăng ca", "late", "đi trễ"]):
-        return (
-            "SELECT department, COUNT(*) AS work_days, ROUND(SUM(ot_hours), 1) AS total_ot_hours, "
-            "ROUND(AVG(late_minutes), 2) AS avg_late_minutes\n"
-            "FROM gold_daily_kpi\n"
-            "GROUP BY department\n"
-            "ORDER BY total_ot_hours DESC"
-        )
-    if any(k in q for k in ["quality", "quarantine", "lỗi dữ liệu", "rác"]):
-        return (
-            "SELECT reject_reason, COUNT(*) AS rejected_rows\n"
-            "FROM silver_quarantine_logs\n"
-            "GROUP BY reject_reason\n"
-            "ORDER BY rejected_rows DESC"
+            "WITH pay_emp AS (\n"
+            "    SELECT employee_id, full_name, department, COUNT(*) AS flagged_months,\n"
+            "           ROUND(SUM(paid_gross_vnd), 0) AS total_paid_vnd,\n"
+            "           ROUND(SUM(payroll_variance_vnd), 0) AS total_variance_vnd\n"
+            "    FROM gold_monthly_payroll_audit\n"
+            "    WHERE ABS(payroll_variance_vnd) >= 1000000\n"
+            "    GROUP BY employee_id, full_name, department\n"
+            ")\n"
+            "SELECT p.employee_id, p.full_name, p.department, s.base_salary_vnd, p.flagged_months,\n"
+            "       p.total_variance_vnd,\n"
+            "       (SELECT COUNT(*) FROM gold_anomalies a WHERE a.employee_id = p.employee_id) AS total_alerts\n"
+            "FROM pay_emp p\n"
+            "INNER JOIN dim_employee_scd2 s ON p.employee_id = s.employee_id AND s.is_current = TRUE\n"
+            "ORDER BY p.total_variance_vnd DESC\n"
+            "LIMIT 15"
         )
     return (
-        "SELECT department, anomaly_type, COUNT(*) AS alert_count, ROUND(SUM(impact_vnd) / 1e6, 2) AS impact_m_vnd\n"
-        "FROM gold_anomalies\n"
-        "GROUP BY department, anomaly_type\n"
-        "ORDER BY alert_count DESC\n"
+        "WITH dept_stats AS (\n"
+        "    SELECT department, anomaly_type, COUNT(*) AS alert_count,\n"
+        "           ROUND(SUM(impact_vnd) / 1e6, 2) AS impact_m_vnd\n"
+        "    FROM gold_anomalies\n"
+        "    GROUP BY department, anomaly_type\n"
+        ")\n"
+        "SELECT d.department, d.anomaly_type, d.alert_count, d.impact_m_vnd,\n"
+        "       ROUND(100.0 * d.alert_count / SUM(d.alert_count) OVER (PARTITION BY d.department), 1) AS dept_share_pct\n"
+        "FROM dept_stats d\n"
+        "ORDER BY d.department, d.alert_count DESC\n"
         "LIMIT 30"
     )
 

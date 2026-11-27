@@ -9,7 +9,12 @@ import pandas as pd
 import pytest
 
 from src.ai.explainer import generate_executive_brief
-from src.ai.text_to_sql import generate_sql_from_question, run_safe_sql, validate_read_only_sql
+from src.ai.text_to_sql import (
+    SAMPLE_QUESTIONS,
+    generate_sql_from_question,
+    run_safe_sql,
+    validate_read_only_sql,
+)
 from src.etl.pipeline import (
     apply_scd2_change,
     ingest_incremental_logs,
@@ -110,7 +115,12 @@ def test_full_medallion_ml_ai_and_de_lab(tmp_path: Path) -> None:
     assert len(dec) == 1
     assert dec.iloc[0]["decision"] == "Confirmed Fraud"
 
-    # 7. Test Text-to-SQL + Guardrail + AI Explainer + Excel Export
+    # 7. Test all 6 Senior Multi-Table JOIN / CTE / Window Function SQL queries + AI Explainer + Excel Export
+    for sample_q in SAMPLE_QUESTIONS:
+        gen_sql, _ = generate_sql_from_question(sample_q)
+        _, res_df = run_safe_sql(gen_sql, gold_dir=gold, silver_dir=silver)
+        assert isinstance(res_df, pd.DataFrame)
+
     gen_sql, _ = generate_sql_from_question("Top 10 employees with highest payroll variance")
     _, res_df = run_safe_sql(gen_sql, gold_dir=gold, silver_dir=silver)
     assert not res_df.empty
