@@ -25,11 +25,23 @@ def explain_alert(
     max_var_pct = float(emp_pay["payroll_variance_pct"].abs().max()) if not emp_pay.empty else 0.0
 
     raw_weights = {
-        "ML Isolation Forest Signal": max(8.0, ml_score * 0.25),
-        "OT Z-Score Deviation": (38.0 + min(20.0, avg_z * 4.0)) if a_type == "phantom_ot" else min(12.0, max(0.0, avg_z * 2.0)),
-        "Payroll Variance Signal": (45.0 + min(25.0, max_var_pct)) if a_type == "payroll_mismatch" else min(10.0, max_var_pct * 0.5),
-        "Cross-Site / Punch Integrity": 52.0 if a_type == "impossible_punch" else (36.0 if a_type == "missing_punch" else 4.0),
-        "Chronic Lateness Pattern": (38.0 + min(15.0, max_late / 5.0)) if a_type == "chronic_lateness" else min(8.0, max_late / 15.0),
+        "ML Isolation Forest Signal": max(8.0, ml_score * 0.22),
+        "OT Z-Score / Legal Cap": (
+            (42.0 + min(18.0, avg_z * 4.0))
+            if a_type in ("phantom_ot", "legal_ot_cap_breach")
+            else min(10.0, max(0.0, avg_z * 2.0))
+        ),
+        "VN Payroll / Multiplier Variance": (
+            (48.0 + min(24.0, max_var_pct))
+            if a_type in ("payroll_mismatch", "ot_multiplier_error", "night_shift_leakage")
+            else min(10.0, max_var_pct * 0.5)
+        ),
+        "Cross-Site / Punch Integrity": (
+            52.0 if a_type == "impossible_punch" else (36.0 if a_type == "missing_punch" else 4.0)
+        ),
+        "Chronic Lateness Pattern": (
+            (38.0 + min(15.0, max_late / 5.0)) if a_type == "chronic_lateness" else min(8.0, max_late / 15.0)
+        ),
     }
 
     total_w = sum(raw_weights.values()) or 1.0

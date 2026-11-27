@@ -19,8 +19,10 @@ FORBIDDEN_SQL_PATTERN = re.compile(
 SCHEMA_DESCRIPTION = """
 Available DuckDB read-only views (from Gold & Silver Parquet marts) & Join Keys:
 1. gold_anomalies(alert_id, employee_id, full_name, department, home_site, work_date, year_month, anomaly_type, severity, risk_score, ml_score, impact_vnd, evidence)
-2. gold_daily_kpi(employee_id, full_name, department, home_site, work_date, year_month, day_of_week, first_in, last_out, punch_count, distinct_sites, is_missing_punch, has_impossible_punch, late_minutes, worked_hours, ot_hours, worked_day, emp_avg_ot, emp_std_ot, emp_avg_late, emp_severe_late_days, ot_zscore)
-3. gold_monthly_payroll_audit(employee_id, full_name, department, home_site, year_month, base_salary_vnd, calc_work_days, calc_ot_hours, calc_late_minutes, missing_punch_days, impossible_punch_days, reported_work_days, reported_ot_hours, calc_expected_ot_pay_vnd, paid_ot_pay_vnd, calc_expected_gross_vnd, paid_gross_vnd, payroll_variance_vnd, payroll_variance_pct)
+   -- anomaly_type values: impossible_punch, phantom_ot, missing_punch, chronic_lateness, payroll_mismatch, ot_multiplier_error, night_shift_leakage, legal_ot_cap_breach
+2. gold_daily_kpi(employee_id, full_name, department, home_site, shift_code, standard_work_days, hourly_rate_vnd, work_date, year_month, day_of_week, day_type, ot_multiplier, first_in, last_out, punch_count, distinct_sites, is_missing_punch, has_impossible_punch, late_minutes, worked_hours, ot_hours, night_regular_hours, night_ot_hours, day_ot_hours, worked_day, calc_daily_night_allow_vnd, calc_daily_ot_pay_vnd, emp_avg_ot, emp_std_ot, emp_avg_late, emp_severe_late_days, ot_zscore)
+   -- shift_code: ADMIN, DAY_SHIFT, NIGHT_SHIFT (overnight 22:00-06:00); day_type: WEEKDAY (1.5x), WEEKLY_REST (2.0x), HOLIDAY (3.0x)
+3. gold_monthly_payroll_audit(employee_id, full_name, department, home_site, shift_code, standard_work_days, year_month, base_salary_vnd, calc_work_days, calc_ot_hours, weekday_ot_150_hours, sunday_ot_200_hours, holiday_ot_300_hours, calc_night_regular_hours, calc_night_ot_hours, calc_late_minutes, missing_punch_days, impossible_punch_days, reported_work_days, reported_ot_hours, calc_expected_night_allow_vnd, paid_night_allowance_vnd, calc_expected_ot_pay_vnd, paid_ot_pay_vnd, calc_expected_gross_vnd, paid_gross_vnd, ot_pay_variance_vnd, night_allowance_variance_vnd, payroll_variance_vnd, payroll_variance_pct)
 4. dim_employee_scd2(employee_id, full_name, department, home_site, base_salary_vnd, hourly_rate_vnd, effective_from, effective_to, is_current, version_num, change_reason)
 5. gold_data_quality_summary(total_raw_logs, quarantined_rows, duplicate_rows_removed, clean_valid_logs, clean_rate_pct, total_daily_records, total_payroll_records)
 6. silver_quarantine_logs(log_id, employee_id, punch_time, punch_type, site, device_id, reject_reason)
@@ -32,12 +34,12 @@ Relationships / Join Keys:
 """
 
 SAMPLE_QUESTIONS: list[str] = [
+    "VN Labor Code OT Breakdown: 150% Weekday, 200% Sunday, 300% Holiday & +30% Night Allowance by department",
     "Rank Top 3 highest-OT employees per department (JOIN SCD2 salary + anomaly count)",
-    "Employees whose OT exceeds their department average by >50% AND have payroll variance",
+    "Employees breaching VN Art. 107 (>40h OT/month) OR having OT multiplier / night-shift leakage",
     "Month-over-Month (MoM) OT cost & payroll variance growth using LAG() window function",
     "Cross-table Risk Matrix: JOIN Daily KPI, Payroll Audit & Anomalies by department",
     "Repeat Offenders: Employees flagged for >=2 distinct anomaly types + total VND impact",
-    "SCD Type 2 Audit: Compare current salary vs historical payroll variance per employee",
 ]
 
 
@@ -70,6 +72,30 @@ def validate_read_only_sql(sql: str) -> str:
 def _intent_fallback_sql(question: str) -> str:
     """Senior-grade multi-table JOIN / CTE / Window Function SQL templates when LLM quota is unavailable."""
     q = question.lower()
+    if any(k in q for k in ["150%", "200%", "300%", "labor code", "ca đêm", "night allowance", "hệ số"]):
+        return (
+            "SELECT p.department,\n"
+            "       ROUND(SUM(p.weekday_ot_150_hours), 1) AS ot_150_weekday_h,\n"
+            "       ROUND(SUM(p.sunday_ot_200_hours), 1) AS ot_200_sunday_h,\n"
+            "       ROUND(SUM(p.holiday_ot_300_hours), 1) AS ot_300_holiday_h,\n"
+            "       ROUND(SUM(p.calc_night_regular_hours), 1) AS night_shift_30pct_h,\n"
+            "       ROUND(SUM(p.ot_pay_variance_vnd) / 1e6, 2) AS ot_multiplier_var_m_vnd,\n"
+            "       ROUND(SUM(p.night_allowance_variance_vnd) / 1e6, 2) AS night_allow_leak_m_vnd\n"
+            "FROM gold_monthly_payroll_audit p\n"
+            "GROUP BY p.department\n"
+            "ORDER BY ot_150_weekday_h DESC"
+        )
+    if any(k in q for k in ["art. 107", "40h", "cap", "vượt trần", "night-shift leakage", "multiplier"]):
+        return (
+            "SELECT a.employee_id, a.full_name, a.department, a.year_month, a.anomaly_type, a.severity,\n"
+            "       p.calc_ot_hours, p.ot_pay_variance_vnd, p.night_allowance_variance_vnd, a.evidence\n"
+            "FROM gold_anomalies a\n"
+            "INNER JOIN gold_monthly_payroll_audit p\n"
+            "    ON a.employee_id = p.employee_id AND a.year_month = p.year_month\n"
+            "WHERE a.anomaly_type IN ('legal_ot_cap_breach', 'ot_multiplier_error', 'night_shift_leakage')\n"
+            "ORDER BY a.risk_score DESC, p.calc_ot_hours DESC\n"
+            "LIMIT 25"
+        )
     if any(k in q for k in ["repeat", "distinct anomaly", "nhiều loại lỗi", "tái phạm"]):
         return (
             "WITH emp_alerts AS (\n"

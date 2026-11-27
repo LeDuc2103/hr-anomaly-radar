@@ -52,7 +52,13 @@ def load_marts() -> dict[str, pd.DataFrame]:
         GOLD_DIR / "dim_employee_scd2.parquet",
         GOLD_DIR / "etl_run_history.parquet",
     ]
-    if not all(p.exists() for p in required):
+    needs_rebuild = not all(p.exists() for p in required)
+    if not needs_rebuild:
+        # Auto-upgrade older v0.2 Parquet files when new v0.3 VN payroll columns are missing
+        pay_cols = pd.read_parquet(GOLD_DIR / "gold_monthly_payroll_audit.parquet").columns
+        if "ot_pay_variance_vnd" not in pay_cols:
+            needs_rebuild = True
+    if needs_rebuild:
         run_full_pipeline(employees=500, months=6, seed=42)
 
     return {
@@ -202,6 +208,29 @@ def main() -> None:
                 labels={"color": "Avg Late (min)"},
             )
             st.plotly_chart(fig_heat, use_container_width=True)
+
+        st.divider()
+        st.subheader("🇻🇳 Vietnam Labor Code 2019 Breakdown (OT 150% / 200% / 300% & Night Shift +30%)")
+        vn_ot = (
+            f_payroll.groupby("department", as_index=False)
+            .agg(
+                weekday_150=("weekday_ot_150_hours", "sum"),
+                sunday_200=("sunday_ot_200_hours", "sum"),
+                holiday_300=("holiday_ot_300_hours", "sum"),
+                night_shift_hrs=("calc_night_regular_hours", "sum"),
+            )
+            .melt(id_vars="department", var_name="category", value_name="hours")
+        )
+        fig_vn = px.bar(
+            vn_ot,
+            x="department",
+            y="hours",
+            color="category",
+            barmode="group",
+            title="Hours by Legal Rate Category & Department",
+            labels={"hours": "Hours", "category": "Labor Code Category"},
+        )
+        st.plotly_chart(fig_vn, use_container_width=True)
 
         st.divider()
         st.subheader("🎛️ Interactive What-If Policy Simulator & 3-Month OT Cost Forecast")
@@ -443,11 +472,20 @@ def main() -> None:
                 "Upload a new CSV with renamed columns (e.g. `emp_code`, `scan_datetime`, `io_flag`). "
                 "The pipeline auto-maps drifted columns, filters rows newer than the watermark, and refreshes Gold + ML."
             )
-            st.download_button(
-                "⬇️ Download Sample Drifted CSV (Oct 2026)",
-                data=make_sample_drifted_csv(),
+            dl1, dl2 = st.columns(2)
+            dl1.download_button(
+                "⬇️ Sample Drifted CSV (EN)",
+                data=make_sample_drifted_csv("generic"),
                 file_name="sample_drifted_oct2026.csv",
                 mime="text/csv",
+                use_container_width=True,
+            )
+            dl2.download_button(
+                "⬇️ Sample ZKTeco VN (dd/MM/yyyy)",
+                data=make_sample_drifted_csv("zkteco_vn"),
+                file_name="sample_zkteco_vn_oct2026.csv",
+                mime="text/csv",
+                use_container_width=True,
             )
 
             uploaded = st.file_uploader("Upload Attendance CSV", type=["csv"])

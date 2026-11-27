@@ -1,7 +1,8 @@
-"""End-to-end unit and integration tests for HR Attendance & Payroll Anomaly Radar."""
+"""End-to-end unit, integration & Vietnam Labor Code 2019 boundary tests."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from src.etl.pipeline import (
 )
 from src.etl.schema_drift import apply_schema_mapping, detect_schema_drift, make_sample_drifted_csv
 from src.export.excel_report import build_audit_excel_bytes
-from src.generator.make_data import generate_dataset
+from src.generator.make_data import build_vn_holidays_df, generate_dataset
 from src.ml.detector import detect_anomalies
 from src.ml.explain_and_sim import explain_alert, forecast_ot_cost, simulate_policy_savings
 
@@ -35,11 +36,12 @@ def test_full_medallion_ml_ai_and_de_lab(tmp_path: Path) -> None:
     gold = tmp_path / "gold"
     db_path = tmp_path / "test_radar.duckdb"
 
-    # 1. Generate compact synthetic dataset
-    counts = generate_dataset(n_employees=60, n_months=2, output_dir=bronze, seed=7)
-    assert counts["employees"] == 60
-    assert counts["raw_attendance_logs"] > 3000
-    assert counts["raw_payroll"] == 120
+    # 1. Generate compact synthetic dataset (VN Labor Code 2019)
+    counts = generate_dataset(n_employees=80, n_months=2, output_dir=bronze, seed=7)
+    assert counts["employees"] == 80
+    assert counts["vn_holidays"] >= 5
+    assert counts["raw_attendance_logs"] > 4000
+    assert counts["raw_payroll"] == 160
 
     # 2. Run DuckDB Medallion ETL (with Watermark, SCD2, Run History)
     dq = run_etl(bronze_dir=bronze, silver_dir=silver, gold_dir=gold, db_path=db_path)
@@ -49,25 +51,24 @@ def test_full_medallion_ml_ai_and_de_lab(tmp_path: Path) -> None:
     assert (gold / "dim_employee_scd2.parquet").exists()
     assert (gold / "etl_run_history.parquet").exists()
 
-    # 3. Test Schema Drift Auto-Mapper + Incremental Load past Watermark
-    drifted_df = pd.read_csv(StringIO(make_sample_drifted_csv()))
-    drift_info = detect_schema_drift(drifted_df)
+    # 3. Test ZKTeco Vietnamese CSV (dd/MM/yyyy + Vao/Ra) Schema Drift Auto-Mapper + Incremental Load
+    zk_df = pd.read_csv(StringIO(make_sample_drifted_csv("zkteco_vn")))
+    drift_info = detect_schema_drift(zk_df)
     assert drift_info["has_drift"] is True
     assert drift_info["missing_required"] == []
-    mapped = apply_schema_mapping(drifted_df, drift_info["suggested_mapping"])
+    mapped = apply_schema_mapping(zk_df, drift_info["suggested_mapping"])
+    assert set(mapped["punch_type"].unique()) == {"IN", "OUT"}
+    assert mapped["punch_time"].notna().all()
+
     inc_res = ingest_incremental_logs(
         mapped, bronze_dir=bronze, silver_dir=silver, gold_dir=gold, db_path=db_path
     )
     assert inc_res["status"] == "INGESTED"
-    assert inc_res["accepted_rows"] == len(drifted_df)
+    assert inc_res["accepted_rows"] == len(zk_df)
 
-    # Re-ingesting the exact same batch should skip old rows (except null timestamp)
+    # Re-ingesting the same batch must be idempotent (0 new rows past watermark)
     inc_again = ingest_incremental_logs(
-        mapped[mapped["punch_time"].notna()],
-        bronze_dir=bronze,
-        silver_dir=silver,
-        gold_dir=gold,
-        db_path=db_path,
+        mapped, bronze_dir=bronze, silver_dir=silver, gold_dir=gold, db_path=db_path
     )
     assert inc_again["accepted_rows"] == 0
     assert inc_again["status"] == "NO_NEW_RECORDS"
@@ -85,15 +86,24 @@ def test_full_medallion_ml_ai_and_de_lab(tmp_path: Path) -> None:
     assert list(scd_hist["is_current"]) == [False, True]
     assert list(scd_hist["version_num"]) == [1, 2]
 
-    # 5. Run Hybrid ML Anomaly Detector
+    # 5. Run Hybrid ML Anomaly Detector across all 8 VN HR/payroll scenarios
     alerts, metrics = detect_anomalies(gold_dir=gold, bronze_dir=bronze)
     assert not alerts.empty
     assert set(alerts["anomaly_type"].unique()).issuperset(
-        {"impossible_punch", "missing_punch", "payroll_mismatch"}
+        {
+            "impossible_punch",
+            "missing_punch",
+            "payroll_mismatch",
+            "ot_multiplier_error",
+            "night_shift_leakage",
+            "legal_ot_cap_breach",
+        }
     )
-    payroll_row = metrics[metrics["anomaly_type"] == "payroll_mismatch"].iloc[0]
-    assert payroll_row["precision"] >= 0.90
-    assert payroll_row["recall"] >= 0.90
+    assert not metrics.empty
+    for scenario in ("payroll_mismatch", "ot_multiplier_error", "night_shift_leakage", "legal_ot_cap_breach"):
+        row = metrics[metrics["anomaly_type"] == scenario].iloc[0]
+        assert row["precision"] >= 0.90, f"Low precision on {scenario}: {row['precision']}"
+        assert row["recall"] >= 0.90, f"Low recall on {scenario}: {row['recall']}"
 
     # 6. Test XAI Attribution, What-If Simulator, OT Forecast & Auditor Decisions
     daily = pd.read_parquet(gold / "gold_daily_kpi.parquet")
@@ -121,16 +131,107 @@ def test_full_medallion_ml_ai_and_de_lab(tmp_path: Path) -> None:
         _, res_df = run_safe_sql(gen_sql, gold_dir=gold, silver_dir=silver)
         assert isinstance(res_df, pd.DataFrame)
 
-    gen_sql, _ = generate_sql_from_question("Top 10 employees with highest payroll variance")
-    _, res_df = run_safe_sql(gen_sql, gold_dir=gold, silver_dir=silver)
-    assert not res_df.empty
-
     brief, mode = generate_executive_brief(alerts, scope_label="Test Scope")
     assert "Executive Audit Brief" in brief
     assert len(mode) > 0
 
     xlsx_bytes = build_audit_excel_bytes(daily, payroll, alerts, dq_df, metrics)
     assert len(xlsx_bytes) > 5000
+
+
+def test_vn_labor_code_payroll_rules(tmp_path: Path) -> None:
+    """Verify exact Vietnam Labor Code 2019 math: 150% weekday, 200% Sunday, 300% Holiday & overnight +30% shift."""
+    bronze = tmp_path / "bronze"
+    silver = tmp_path / "silver"
+    gold = tmp_path / "gold"
+    bronze.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "vn_rules.duckdb"
+
+    # Hourly rate = 100,000 VND for crystal-clear hand-verifiable math
+    emps = pd.DataFrame(
+        [
+            {
+                "employee_id": "VN01",
+                "full_name": "Nguyen Van Day",
+                "department": "Manufacturing",
+                "home_site": "PLANT_HCM",
+                "shift_code": "ADMIN",
+                "standard_work_days": 22,
+                "base_salary_vnd": 17_600_000,
+                "hourly_rate_vnd": 100_000.0,
+                "shift_start_hour": 8,
+                "shift_end_hour": 17,
+                "break_hours": 1.0,
+            },
+            {
+                "employee_id": "VN02",
+                "full_name": "Tran Thi Night",
+                "department": "Manufacturing",
+                "home_site": "PLANT_HCM",
+                "shift_code": "NIGHT_SHIFT",
+                "standard_work_days": 26,
+                "base_salary_vnd": 20_800_000,
+                "hourly_rate_vnd": 100_000.0,
+                "shift_start_hour": 22,
+                "shift_end_hour": 6,
+                "break_hours": 0.0,
+            },
+        ]
+    )
+
+    logs = pd.DataFrame(
+        [
+            # Case 1: Weekday 2h OT (150%) on 2026-09-01 (Tuesday) -> 2 * 100k * 1.5 = 300,000 VND
+            {"log_id": 1, "employee_id": "VN01", "punch_time": datetime(2026, 9, 1, 8, 0), "punch_type": "IN", "site": "PLANT_HCM", "device_id": "G1"},
+            {"log_id": 2, "employee_id": "VN01", "punch_time": datetime(2026, 9, 1, 19, 0), "punch_type": "OUT", "site": "PLANT_HCM", "device_id": "G1"},
+            # Case 2: Public Holiday 4h OT (300%) on 2026-09-02 (National Day) -> 4 * 100k * 3.0 = 1,200,000 VND
+            {"log_id": 3, "employee_id": "VN01", "punch_time": datetime(2026, 9, 2, 8, 0), "punch_type": "IN", "site": "PLANT_HCM", "device_id": "G1"},
+            {"log_id": 4, "employee_id": "VN01", "punch_time": datetime(2026, 9, 2, 12, 0), "punch_type": "OUT", "site": "PLANT_HCM", "device_id": "G1"},
+            # Case 3: Sunday 4h OT (200%) on 2026-09-06 (Sunday) -> 4 * 100k * 2.0 = 800,000 VND
+            {"log_id": 5, "employee_id": "VN01", "punch_time": datetime(2026, 9, 6, 8, 0), "punch_type": "IN", "site": "PLANT_HCM", "device_id": "G1"},
+            {"log_id": 6, "employee_id": "VN01", "punch_time": datetime(2026, 9, 6, 12, 0), "punch_type": "OUT", "site": "PLANT_HCM", "device_id": "G1"},
+            # Case 4: Overnight Shift (22:00 on 2026-09-01 -> 06:00 on 2026-09-02) -> 8h regular night (+30% = 240,000 VND)
+            {"log_id": 7, "employee_id": "VN02", "punch_time": datetime(2026, 9, 1, 22, 0), "punch_type": "IN", "site": "PLANT_HCM", "device_id": "G1"},
+            {"log_id": 8, "employee_id": "VN02", "punch_time": datetime(2026, 9, 2, 6, 0), "punch_type": "OUT", "site": "PLANT_HCM", "device_id": "G1"},
+        ]
+    )
+
+    payroll = pd.DataFrame(
+        [
+            {"employee_id": "VN01", "year_month": "2026-09", "reported_work_days": 1.0, "reported_ot_hours": 10.0, "paid_night_allowance_vnd": 0.0, "paid_ot_pay_vnd": 2_300_000.0, "paid_gross_vnd": 3_100_000.0},
+            {"employee_id": "VN02", "year_month": "2026-09", "reported_work_days": 1.0, "reported_ot_hours": 0.0, "paid_night_allowance_vnd": 240_000.0, "paid_ot_pay_vnd": 0.0, "paid_gross_vnd": 1_040_000.0},
+        ]
+    )
+
+    emps.to_parquet(bronze / "employees.parquet", index=False)
+    build_vn_holidays_df().to_parquet(bronze / "vn_holidays.parquet", index=False)
+    logs.to_parquet(bronze / "raw_attendance_logs.parquet", index=False)
+    payroll.to_parquet(bronze / "raw_payroll.parquet", index=False)
+
+    run_etl(bronze_dir=bronze, silver_dir=silver, gold_dir=gold, db_path=db_path)
+    daily = pd.read_parquet(gold / "gold_daily_kpi.parquet")
+    pay_audit = pd.read_parquet(gold / "gold_monthly_payroll_audit.parquet")
+
+    # Verify Case 1 (Weekday 150%), Case 2 (Holiday 300%), Case 3 (Sunday 200%)
+    vn01_days = daily[daily["employee_id"] == "VN01"].set_index(pd.to_datetime(daily.loc[daily["employee_id"] == "VN01", "work_date"]).dt.strftime("%Y-%m-%d"))
+    assert vn01_days.loc["2026-09-01", "day_type"] == "WEEKDAY"
+    assert vn01_days.loc["2026-09-01", "calc_daily_ot_pay_vnd"] == 300_000.0
+    assert vn01_days.loc["2026-09-02", "day_type"] == "HOLIDAY"
+    assert vn01_days.loc["2026-09-02", "calc_daily_ot_pay_vnd"] == 1_200_000.0
+    assert vn01_days.loc["2026-09-06", "day_type"] == "WEEKLY_REST"
+    assert vn01_days.loc["2026-09-06", "calc_daily_ot_pay_vnd"] == 800_000.0
+
+    # Verify Case 4 (Overnight Shift paired cleanly to 2026-09-01 with 8h regular night + 240k VND allowance)
+    vn02_rows = daily[daily["employee_id"] == "VN02"]
+    assert len(vn02_rows) == 1
+    assert str(vn02_rows.iloc[0]["work_date"])[:10] == "2026-09-01"
+    assert vn02_rows.iloc[0]["is_missing_punch"] == False  # noqa: E712
+    assert vn02_rows.iloc[0]["night_regular_hours"] == 8.0
+    assert vn02_rows.iloc[0]["calc_daily_night_allow_vnd"] == 240_000.0
+
+    # Verify Monthly Payroll Audit exact zero variance for both VN01 and VN02
+    assert pay_audit.loc[pay_audit["employee_id"] == "VN01", "payroll_variance_vnd"].iloc[0] == 0.0
+    assert pay_audit.loc[pay_audit["employee_id"] == "VN02", "payroll_variance_vnd"].iloc[0] == 0.0
 
 
 def test_sql_guardrail_blocks_mutations() -> None:

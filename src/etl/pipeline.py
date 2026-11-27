@@ -172,6 +172,11 @@ def run_etl(
         # Bronze load
         t_b = time.perf_counter()
         con.execute(f"CREATE OR REPLACE TABLE bronze_employees AS SELECT * FROM read_parquet('{(b_dir / 'employees.parquet').as_posix()}')")
+        holidays_path = b_dir / "vn_holidays.parquet"
+        if holidays_path.exists():
+            con.execute(f"CREATE OR REPLACE TABLE bronze_vn_holidays AS SELECT * FROM read_parquet('{holidays_path.as_posix()}')")
+        else:
+            con.execute("CREATE OR REPLACE TABLE bronze_vn_holidays (holiday_date DATE, holiday_name VARCHAR)")
         con.execute(f"CREATE OR REPLACE TABLE bronze_attendance_logs AS SELECT * FROM read_parquet('{(b_dir / 'raw_attendance_logs.parquet').as_posix()}')")
         con.execute(f"CREATE OR REPLACE TABLE bronze_payroll AS SELECT * FROM read_parquet('{(b_dir / 'raw_payroll.parquet').as_posix()}')")
         if run_mode == "FULL_REFRESH":

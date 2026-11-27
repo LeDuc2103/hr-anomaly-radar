@@ -2,7 +2,15 @@
 
 All notable changes to **HR Attendance & Payroll Anomaly Radar** are documented in this file (Keep a Changelog format).
 
-## [Unreleased]
+## [0.3.0] - 2026-11-27
+### Added
+- **Vietnam Labor Code 2019 Payroll Engine:** `ADMIN`, `DAY_SHIFT`, and overnight `NIGHT_SHIFT` (`22:00–06:00` crossing midnight) shift pairing in DuckDB SQL; statutory 2026 holiday calendar (`vn_holidays.parquet`); `150%` weekday / `200%` Sunday / `300%` holiday OT multipliers; `+30%` night-shift allowance; `+20%` night-OT stacking; parameterized `standard_work_days` (*công chuẩn* 22/26).
+- **3 New VN Payroll Anomaly Scenarios (8 total):** `ot_multiplier_error` (*sai hệ số tăng ca*), `night_shift_leakage` (*khai khống phụ cấp ca đêm +30%*), and `legal_ot_cap_breach` (*vượt trần tăng ca >40h/tháng — Điều 107 BLLĐ*).
+- **Vietnamese Timekeeper Schema Drift Preset:** ZKTeco / Ronald Jack / Paradise HR column aliases (`Ma_NV`, `Ngay_Gio`, `Vao_Ra`, `Chi_Nhanh`, `May_Cham_Cong`), `dd/MM/yyyy` date parsing, and `C/In`/`C/Out`/`Vào`/`Ra` normalization.
+- **Dashboard & Text-to-SQL:** Added Vietnam Labor Code OT & Night-Shift breakdown chart in Tab 1, ZKTeco VN sample CSV download in Tab 4, and updated Text-to-SQL views/templates.
+- **Boundary Unit Tests:** Added `test_vn_labor_code_payroll_rules` verifying exact VND math across all day types and overnight shifts.
+
+## [0.2.5] - 2026-11-27
 ### Added
 - Startup Agent Operating System: `AGENTS.md`, `CLAUDE.md`, `.agents/rules/knowledge-sync.md`.
 - 10 specialist sub-agent definitions in `.agents/agents/`.

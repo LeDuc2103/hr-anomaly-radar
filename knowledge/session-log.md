@@ -4,6 +4,23 @@
 
 ---
 
+## 2026-11-27 — `v0.3` Vietnam Labor Code 2019 Payroll Compliance Engine
+- **Focus / Roles:** `04-vn-payroll-expert`, `02-data-engineer`, `03-ml-xai-engineer`, `06-frontend-dashboard-engineer`, `07-genai-text2sql-engineer`, `08-qa-test-engineer`
+- **What Was Done:**
+  - Implemented multi-shift attendance & payroll engine (`ADMIN`, `DAY_SHIFT`, overnight `NIGHT_SHIFT` 22:00–06:00) with parameterized `standard_work_days` (*công chuẩn* 22/26) and 2026 Vietnam statutory holidays (`vn_holidays.parquet`).
+  - Implemented overnight shift midnight pairing in `sql/01_silver_clean.sql` (morning `OUT < 14:00` attributed to `shift_date = D - 1`) and exact Labor Code Art. 98 math (`150%` weekday, `200%` Sunday, `300%` holiday, `+30%` night shift, `+20%` night-OT stacking) in `sql/02_gold_mart.sql`.
+  - Added 3 new Vietnamese payroll anomaly scenarios in `src/ml/detector.py` (8 scenarios total): `ot_multiplier_error`, `night_shift_leakage`, and `legal_ot_cap_breach` (>40h/month per Art. 107), plus updated XAI attribution weights.
+  - Added ZKTeco / Ronald Jack / Paradise HR Vietnamese column aliases & `dd/MM/yyyy` + `Vào/Ra` normalization in `src/etl/schema_drift.py`.
+  - Added VN Labor Code OT & Night-Shift breakdown chart (Tab 1), ZKTeco VN sample CSV download (Tab 4), auto-upgrade check in `load_marts()`, and updated Text-to-SQL schema & sample queries.
+  - Added exact boundary math test `test_vn_labor_code_payroll_rules` in `tests/test_pipeline.py`.
+- **Decisions & Rationale:**
+  - Scoped `phantom_ot` detection to `day_type = 'WEEKDAY'` only — *Why:* Prevents false positives on legitimate 8-hour Sunday (`200%`) and Public Holiday (`300%`) OT shifts.
+  - Decomposed monthly payroll variance into 3 orthogonal buckets (`ot_multiplier_error`, `night_shift_leakage`, and residual `payroll_mismatch`) — *Why:* Gives C&B auditors actionable root-cause separation instead of a single generic mismatch flag.
+- **Verification:** `python -m src.run_all` (137,846 raw logs, 99.02% clean rate, 1,786 alerts across 8 scenarios; Precision 1.0000 across all 8, Recall 0.9918–1.0000) & `pytest -v` (3/3 passed in 6.94s).
+- **Next Recommended Step:** Start **`v1.0` Pilot Ready** — implement **P1-1 PII Pseudonymization Gate (Decree 13/2023/NĐ-CP)** and **P1-3 SQL Guardrail Hardening v2** (blocking DuckDB `read_csv*`/`read_parquet` inside user SQL).
+
+---
+
 ## 2026-11-27 — Startup Operating System, Specialist Team, Skills & Knowledge Base
 - **Focus / Roles:** `01-product-strategist`, `04-vn-payroll-expert`, `10-technical-writer`
 - **What Was Done:**

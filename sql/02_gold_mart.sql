@@ -1,5 +1,5 @@
 -- ============================================================================
--- GOLD LAYER: Analytics Marts, Payroll Audit & Data Quality Observability
+-- GOLD LAYER: Daily KPI, Vietnam Labor Code Payroll Audit & DQ Observability
 -- ============================================================================
 
 -- 1. Daily KPI Mart with employee-level OT baseline and Z-score
@@ -7,8 +7,8 @@ CREATE OR REPLACE TABLE gold_daily_kpi AS
 WITH emp_stats AS (
     SELECT
         employee_id,
-        AVG(ot_hours) AS emp_avg_ot,
-        COALESCE(STDDEV_SAMP(ot_hours), 0.0) AS emp_std_ot,
+        AVG(CASE WHEN day_type = 'WEEKDAY' THEN ot_hours ELSE NULL END) AS emp_avg_ot,
+        COALESCE(STDDEV_SAMP(CASE WHEN day_type = 'WEEKDAY' THEN ot_hours ELSE NULL END), 0.0) AS emp_std_ot,
         AVG(late_minutes) AS emp_avg_late,
         SUM(CASE WHEN late_minutes >= 30 THEN 1 ELSE 0 END) AS emp_severe_late_days
     FROM silver_daily_attendance
@@ -16,18 +16,19 @@ WITH emp_stats AS (
 )
 SELECT
     a.*,
-    ROUND(s.emp_avg_ot, 2) AS emp_avg_ot,
-    ROUND(s.emp_std_ot, 2) AS emp_std_ot,
-    ROUND(s.emp_avg_late, 2) AS emp_avg_late,
-    s.emp_severe_late_days,
+    ROUND(COALESCE(s.emp_avg_ot, 0.0), 2) AS emp_avg_ot,
+    ROUND(COALESCE(s.emp_std_ot, 0.0), 2) AS emp_std_ot,
+    ROUND(COALESCE(s.emp_avg_late, 0.0), 2) AS emp_avg_late,
+    COALESCE(s.emp_severe_late_days, 0) AS emp_severe_late_days,
     CASE
-        WHEN s.emp_std_ot > 0.1 THEN ROUND((a.ot_hours - s.emp_avg_ot) / s.emp_std_ot, 2)
+        WHEN a.day_type = 'WEEKDAY' AND s.emp_std_ot > 0.1
+        THEN ROUND((a.ot_hours - s.emp_avg_ot) / s.emp_std_ot, 2)
         ELSE 0.0
     END AS ot_zscore
 FROM silver_daily_attendance a
 INNER JOIN emp_stats s ON a.employee_id = s.employee_id;
 
--- 2. Monthly Payroll vs Attendance Reconciliation Mart
+-- 2. Monthly Payroll vs Attendance Reconciliation Mart (VN Labor Code 2019: 150%/200%/300% + Night +30%)
 CREATE OR REPLACE TABLE gold_monthly_payroll_audit AS
 WITH att_monthly AS (
     SELECT
@@ -35,56 +36,64 @@ WITH att_monthly AS (
         year_month,
         SUM(worked_day) AS calc_work_days,
         ROUND(SUM(ot_hours), 2) AS calc_ot_hours,
+        ROUND(SUM(CASE WHEN day_type = 'WEEKDAY' THEN ot_hours ELSE 0.0 END), 2) AS weekday_ot_150_hours,
+        ROUND(SUM(CASE WHEN day_type = 'WEEKLY_REST' THEN ot_hours ELSE 0.0 END), 2) AS sunday_ot_200_hours,
+        ROUND(SUM(CASE WHEN day_type = 'HOLIDAY' THEN ot_hours ELSE 0.0 END), 2) AS holiday_ot_300_hours,
+        ROUND(SUM(night_regular_hours), 2) AS calc_night_regular_hours,
+        ROUND(SUM(night_ot_hours), 2) AS calc_night_ot_hours,
+        ROUND(SUM(calc_daily_night_allow_vnd), 0) AS calc_expected_night_allow_vnd,
+        ROUND(SUM(calc_daily_ot_pay_vnd), 0) AS calc_expected_ot_pay_vnd,
         SUM(late_minutes) AS calc_late_minutes,
         SUM(CASE WHEN is_missing_punch THEN 1 ELSE 0 END) AS missing_punch_days,
         SUM(CASE WHEN has_impossible_punch THEN 1 ELSE 0 END) AS impossible_punch_days
     FROM silver_daily_attendance
     GROUP BY employee_id, year_month
+),
+calc AS (
+    SELECT
+        p.employee_id,
+        e.full_name,
+        e.department,
+        e.home_site,
+        e.shift_code,
+        e.standard_work_days,
+        p.year_month,
+        e.base_salary_vnd,
+        COALESCE(a.calc_work_days, 0.0) AS calc_work_days,
+        COALESCE(a.calc_ot_hours, 0.0) AS calc_ot_hours,
+        COALESCE(a.weekday_ot_150_hours, 0.0) AS weekday_ot_150_hours,
+        COALESCE(a.sunday_ot_200_hours, 0.0) AS sunday_ot_200_hours,
+        COALESCE(a.holiday_ot_300_hours, 0.0) AS holiday_ot_300_hours,
+        COALESCE(a.calc_night_regular_hours, 0.0) AS calc_night_regular_hours,
+        COALESCE(a.calc_night_ot_hours, 0.0) AS calc_night_ot_hours,
+        COALESCE(a.calc_late_minutes, 0) AS calc_late_minutes,
+        COALESCE(a.missing_punch_days, 0) AS missing_punch_days,
+        COALESCE(a.impossible_punch_days, 0) AS impossible_punch_days,
+        p.reported_work_days,
+        p.reported_ot_hours,
+        COALESCE(a.calc_expected_night_allow_vnd, 0.0) AS calc_expected_night_allow_vnd,
+        p.paid_night_allowance_vnd,
+        COALESCE(a.calc_expected_ot_pay_vnd, 0.0) AS calc_expected_ot_pay_vnd,
+        p.paid_ot_pay_vnd,
+        ROUND(
+            (e.base_salary_vnd * (COALESCE(a.calc_work_days, 0.0) / NULLIF(e.standard_work_days, 0)))
+            + COALESCE(a.calc_expected_ot_pay_vnd, 0.0)
+            + COALESCE(a.calc_expected_night_allow_vnd, 0.0)
+            - ((COALESCE(a.calc_late_minutes, 0) / 60.0) * e.hourly_rate_vnd),
+            0
+        ) AS calc_expected_gross_vnd,
+        p.paid_gross_vnd
+    FROM bronze_payroll p
+    INNER JOIN bronze_employees e ON p.employee_id = e.employee_id
+    LEFT JOIN att_monthly a ON p.employee_id = a.employee_id AND p.year_month = a.year_month
 )
 SELECT
-    p.employee_id,
-    e.full_name,
-    e.department,
-    e.home_site,
-    p.year_month,
-    e.base_salary_vnd,
-    a.calc_work_days,
-    a.calc_ot_hours,
-    a.calc_late_minutes,
-    a.missing_punch_days,
-    a.impossible_punch_days,
-    p.reported_work_days,
-    p.reported_ot_hours,
-    ROUND(a.calc_ot_hours * e.hourly_rate_vnd * 1.5, 0) AS calc_expected_ot_pay_vnd,
-    p.paid_ot_pay_vnd,
-    ROUND(
-        (e.base_salary_vnd * (a.calc_work_days / 22.0))
-        + (a.calc_ot_hours * e.hourly_rate_vnd * 1.5)
-        - ((a.calc_late_minutes / 60.0) * e.hourly_rate_vnd),
-        0
-    ) AS calc_expected_gross_vnd,
-    p.paid_gross_vnd,
-    ROUND(
-        p.paid_gross_vnd - (
-            (e.base_salary_vnd * (a.calc_work_days / 22.0))
-            + (a.calc_ot_hours * e.hourly_rate_vnd * 1.5)
-            - ((a.calc_late_minutes / 60.0) * e.hourly_rate_vnd)
-        ),
-        0
-    ) AS payroll_variance_vnd,
-    ROUND(
-        100.0 * (
-            p.paid_gross_vnd - (
-                (e.base_salary_vnd * (a.calc_work_days / 22.0))
-                + (a.calc_ot_hours * e.hourly_rate_vnd * 1.5)
-                - ((a.calc_late_minutes / 60.0) * e.hourly_rate_vnd)
-            )
-        ) / NULLIF(e.base_salary_vnd, 0),
-        2
-    ) AS payroll_variance_pct
-FROM bronze_payroll p
-INNER JOIN bronze_employees e ON p.employee_id = e.employee_id
-LEFT JOIN att_monthly a ON p.employee_id = a.employee_id AND p.year_month = a.year_month;
+    *,
+    ROUND(paid_ot_pay_vnd - calc_expected_ot_pay_vnd, 0) AS ot_pay_variance_vnd,
+    ROUND(paid_night_allowance_vnd - calc_expected_night_allow_vnd, 0) AS night_allowance_variance_vnd,
+    ROUND(paid_gross_vnd - calc_expected_gross_vnd, 0) AS payroll_variance_vnd,
+    ROUND(100.0 * (paid_gross_vnd - calc_expected_gross_vnd) / NULLIF(base_salary_vnd, 0), 2) AS payroll_variance_pct
+FROM calc;
 
 -- 3. Data Quality Observability Summary
 CREATE OR REPLACE TABLE gold_data_quality_summary AS
