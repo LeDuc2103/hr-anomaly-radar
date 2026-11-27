@@ -70,3 +70,14 @@ streamlit run src/dashboard/app.py
 ```bash
 pytest -v
 ```
+
+---
+
+## Startup & Agent Operating System
+
+This repository is structured to scale from a single-founder prototype into a startup-grade HR & Payroll Integrity SaaS for Vietnamese SMEs:
+
+- **Agent Entrypoint:** [AGENTS.md](AGENTS.md) & [CLAUDE.md](CLAUDE.md) — orchestrates 10 specialist sub-agents (`.agents/agents/`), 8 reusable workflow skills (`.agents/skills/`), and continuous memory rules (`.agents/rules/knowledge-sync.md`).
+- **Persistent Knowledge Base:** [knowledge/INDEX.md](knowledge/INDEX.md) — living architecture, data dictionary, Vietnamese HR/payroll domain glossary, ADRs, roadmap, changelog, and session log.
+- **Startup Strategy Layer:** [business/icp-and-value-prop.md](business/icp-and-value-prop.md) — target SME ICP, pricing tiers, Vietnamese HRIS competitor matrix, 90-day MVP milestones, and go-to-market plan.
+
