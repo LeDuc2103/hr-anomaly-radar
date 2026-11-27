@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Environment
+.env
+
+# Generated data artifacts (keep folder structure)
+data/bronze/*.parquet
+data/bronze/*.csv
+data/silver/*.parquet
+data/gold/*.parquet
+data/*.duckdb
+data/*.duckdb.wal
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
