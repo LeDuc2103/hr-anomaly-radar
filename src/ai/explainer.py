@@ -95,11 +95,15 @@ def _get_secret(key: str, default: str = "") -> str:
         return default
 
 
-def generate_executive_brief(anomalies: pd.DataFrame, scope_label: str = "All Departments") -> tuple[str, str]:
+def generate_executive_brief(
+    anomalies: pd.DataFrame,
+    scope_label: str = "All Departments",
+    model_override: str | None = None,
+) -> tuple[str, str]:
     """Return (markdown_brief, source_mode) where source_mode is 'Gemini API' or 'Deterministic Fallback'."""
     ctx = _build_context(anomalies, scope_label)
     api_key = _get_secret("GEMINI_API_KEY")
-    model_name = _get_secret("GEMINI_MODEL", "gemini-2.0-flash") or "gemini-2.0-flash"
+    model_name = (model_override or _get_secret("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
 
     if not api_key:
         return _fallback_brief(ctx), "Deterministic Fallback (set GEMINI_API_KEY to enable live Gemini)"

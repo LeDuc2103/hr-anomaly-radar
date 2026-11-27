@@ -122,10 +122,13 @@ def _intent_fallback_sql(question: str) -> str:
     )
 
 
-def generate_sql_from_question(question: str) -> tuple[str, str]:
+def generate_sql_from_question(
+    question: str,
+    model_override: str | None = None,
+) -> tuple[str, str]:
     """Generate a safe DuckDB SELECT query from a natural-language question (EN or VI)."""
     api_key = _get_secret("GEMINI_API_KEY")
-    model_name = _get_secret("GEMINI_MODEL", "gemini-2.0-flash") or "gemini-2.0-flash"
+    model_name = (model_override or _get_secret("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
 
     if api_key:
         prompt = (
@@ -144,11 +147,13 @@ def generate_sql_from_question(question: str) -> tuple[str, str]:
             if raw_sql:
                 safe_sql = validate_read_only_sql(raw_sql)
                 return safe_sql, f"Gemini Text-to-SQL ({model_name})"
-        except Exception:
-            pass
+        except Exception as exc:
+            fallback_sql = validate_read_only_sql(_intent_fallback_sql(question))
+            short_err = str(exc).splitlines()[0][:140]
+            return fallback_sql, f"Fallback — Gemini ({model_name}) error: {short_err}"
 
     fallback_sql = validate_read_only_sql(_intent_fallback_sql(question))
-    return fallback_sql, "Smart Intent Router (Fallback — no API key needed)"
+    return fallback_sql, "Smart Intent Router (Fallback — no GEMINI_API_KEY configured)"
 
 
 def run_safe_sql(

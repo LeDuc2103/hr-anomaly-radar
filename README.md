@@ -1,5 +1,9 @@
 # HR Attendance & Payroll Anomaly Radar
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Streamlit%20Cloud-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://hr-anomaly-radar-bbfjh5f28uso3szpceepws.streamlit.app/)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
+[![DuckDB](https://img.shields.io/badge/DuckDB-Medallion%20ETL-FFF000?style=for-the-badge&logo=duckdb&logoColor=black)](https://duckdb.org)
+
 End-to-end **Data Engineering + Machine Learning + GenAI + Prescriptive Analytics** platform for detecting enterprise attendance fraud, overtime spikes, and payroll discrepancies.
 
 > **Privacy Note:** 100% of data is generated synthetically via `src/generator/make_data.py` with labeled anomaly scenarios for reproducible benchmarking.

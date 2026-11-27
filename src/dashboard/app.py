@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.ai.explainer import generate_executive_brief
+from src.ai.explainer import _get_secret, generate_executive_brief
 from src.ai.text_to_sql import SAMPLE_QUESTIONS, generate_sql_from_question, run_safe_sql
 from src.config import GOLD_DIR, SILVER_DIR
 from src.etl.pipeline import (
@@ -106,6 +106,16 @@ def main() -> None:
         & anomalies["severity"].isin(sel_sev)
         & anomalies["anomaly_type"].isin(sel_types)
     ]
+
+    st.sidebar.divider()
+    st.sidebar.subheader("🤖 AI Engine Settings")
+    has_key = bool(_get_secret("GEMINI_API_KEY"))
+    st.sidebar.caption("Gemini API Key: **Connected**" if has_key else "Gemini API Key: **Not set (Fallback)**")
+    model_options = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"]
+    default_model = _get_secret("GEMINI_MODEL", "gemini-2.5-flash")
+    if default_model not in model_options:
+        model_options.insert(0, default_model)
+    selected_model = st.sidebar.selectbox("Gemini Model", model_options, index=model_options.index(default_model))
 
     st.sidebar.divider()
     st.sidebar.subheader("Export & Actions")
@@ -271,8 +281,8 @@ def main() -> None:
             st.subheader("🤖 GenAI Audit Copilot")
             scope = ", ".join(sel_depts) if len(sel_depts) <= 2 else f"{len(sel_depts)} Departments"
             if st.button("Generate Executive Audit Brief", type="primary"):
-                with st.spinner("Analyzing anomalies..."):
-                    brief, mode = generate_executive_brief(f_anom, scope_label=scope)
+                with st.spinner(f"Analyzing anomalies with {selected_model}..."):
+                    brief, mode = generate_executive_brief(f_anom, scope_label=scope, model_override=selected_model)
                 st.caption(f"Engine: **{mode}**")
                 st.markdown(brief)
             else:
@@ -368,7 +378,7 @@ def main() -> None:
         for idx, sample_q in enumerate(SAMPLE_QUESTIONS):
             if q_cols[idx % 3].button(sample_q, key=f"sample_q_{idx}", use_container_width=True):
                 st.session_state["nl_question"] = sample_q
-                sql_gen, engine_lbl = generate_sql_from_question(sample_q)
+                sql_gen, engine_lbl = generate_sql_from_question(sample_q, model_override=selected_model)
                 st.session_state["sql_editor"] = sql_gen
                 st.session_state["sql_engine"] = engine_lbl
 
@@ -379,7 +389,7 @@ def main() -> None:
         )
 
         if st.button("✨ Generate SQL from Question", type="primary"):
-            sql_gen, engine_lbl = generate_sql_from_question(question)
+            sql_gen, engine_lbl = generate_sql_from_question(question, model_override=selected_model)
             st.session_state["nl_question"] = question
             st.session_state["sql_editor"] = sql_gen
             st.session_state["sql_engine"] = engine_lbl
