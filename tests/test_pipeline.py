@@ -234,6 +234,104 @@ def test_vn_labor_code_payroll_rules(tmp_path: Path) -> None:
     assert pay_audit.loc[pay_audit["employee_id"] == "VN02", "payroll_variance_vnd"].iloc[0] == 0.0
 
 
+def test_client_onboarding_pii_and_approved_ot_suppression() -> None:
+    """Level 1 & 2 test: 4-sheet VN Excel workbook, Decree 13 PII masking & Approved OT suppression."""
+    from src.etl.client_onboarding import (
+        build_client_excel_template_bytes,
+        get_tenant_paths,
+        onboard_and_audit_client,
+        parse_multisheet_excel,
+        purge_tenant_workspace,
+    )
+
+    tid = "pytest_sme_l1_l2"
+    purge_tenant_workspace(tid)
+    try:
+        wb_bytes = build_client_excel_template_bytes()
+        sheets = parse_multisheet_excel(wb_bytes)
+        summary = onboard_and_audit_client(
+            tenant_id=tid,
+            raw_employees=sheets["employees"],
+            raw_attendance=sheets["attendance"],
+            raw_payroll=sheets["payroll"],
+            raw_approved=sheets["approved"],
+            pseudonymize=True,
+            default_std_days=26,
+        )
+        assert summary["employees_loaded"] == 4
+        assert summary["approved_requests_loaded"] == 1
+        assert summary["flagged_anomalies"] >= 4
+
+        paths = get_tenant_paths(tid)
+        emp_stored = pd.read_parquet(paths["bronze"] / "employees.parquet")
+        # Verify Decree 13 PII pseudonymization: zero real names persisted
+        assert all(str(n).startswith("MASKED_") for n in emp_stored["full_name"])
+
+        alerts = pd.read_parquet(paths["gold"] / "gold_anomalies.parquet")
+        types = set(alerts["anomaly_type"].unique())
+        assert {"impossible_punch", "ot_multiplier_error", "night_shift_leakage", "missing_punch", "payroll_mismatch"}.issubset(types)
+        # SME001's 4h OT on Sep 1 was pre-approved -> must NOT be falsely flagged as phantom_ot
+        assert not ((alerts["employee_id"] == "SME001") & (alerts["anomaly_type"] == "phantom_ot")).any()
+    finally:
+        assert purge_tenant_workspace(tid) is True
+
+
+def test_level3_fastapi_multitenant_lifecycle() -> None:
+    """Level 3 test: FastAPI upload -> webhook incremental sync -> anomalies -> Excel export -> Decree 13 purge."""
+    from fastapi.testclient import TestClient
+
+    from src.api.main import app
+    from src.etl.client_onboarding import build_client_excel_template_bytes, purge_tenant_workspace
+
+    tid = "pytest_api_l3"
+    purge_tenant_workspace(tid)
+    client = TestClient(app)
+    try:
+        assert client.get("/health").status_code == 200
+
+        # 1. Upload multi-sheet Excel workbook
+        wb_bytes = build_client_excel_template_bytes()
+        up_resp = client.post(
+            f"/api/v1/tenants/{tid}/audit/upload?pseudonymize_pii=true&default_std_days=26",
+            files={"file": ("company.xlsx", wb_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert up_resp.status_code == 200
+        body = up_resp.json()
+        assert body["tenant_id"] == tid
+        assert body["flagged_anomalies"] >= 4
+
+        # 2. Push incremental attendance webhook batch (Oct 1, 2026 — past watermark)
+        wh_resp = client.post(
+            f"/api/v1/tenants/{tid}/sync/webhook",
+            json={
+                "source_system": "paradise_hr",
+                "events": [
+                    {"employee_id": "SME003", "punch_time": "2026-10-01 08:00:00", "punch_type": "IN", "site": "OFFICE_Q1", "device_id": "PARADISE_01"},
+                    {"employee_id": "SME003", "punch_time": "2026-10-01 17:05:00", "punch_type": "OUT", "site": "OFFICE_Q1", "device_id": "PARADISE_01"},
+                ],
+            },
+        )
+        assert wh_resp.status_code == 200
+        assert wh_resp.json()["status"] == "INGESTED"
+        assert wh_resp.json()["accepted_rows"] == 2
+
+        # 3. Query anomalies & stream Excel Audit Pack
+        an_resp = client.get(f"/api/v1/tenants/{tid}/anomalies?severity=Critical")
+        assert an_resp.status_code == 200
+        assert an_resp.json()["total_matching"] >= 3
+
+        xl_resp = client.get(f"/api/v1/tenants/{tid}/report/excel")
+        assert xl_resp.status_code == 200
+        assert len(xl_resp.content) > 5000
+
+        # 4. Decree 13 Right-to-Erasure purge
+        del_resp = client.delete(f"/api/v1/tenants/{tid}")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["purged"] is True
+    finally:
+        purge_tenant_workspace(tid)
+
+
 def test_sql_guardrail_blocks_mutations() -> None:
     with pytest.raises(ValueError, match="SELECT or WITH"):
         validate_read_only_sql("DROP TABLE gold_anomalies")
@@ -241,3 +339,7 @@ def test_sql_guardrail_blocks_mutations() -> None:
         validate_read_only_sql("SELECT * FROM gold_anomalies; DROP TABLE gold_anomalies")
     with pytest.raises(ValueError, match="forbidden keyword"):
         validate_read_only_sql("SELECT * FROM (DELETE FROM gold_anomalies)")
+    with pytest.raises(ValueError, match="forbidden keyword"):
+        validate_read_only_sql("SELECT * FROM read_parquet('data/tenants/other/bronze/employees.parquet')")
+    with pytest.raises(ValueError, match="forbidden keyword"):
+        validate_read_only_sql("SELECT * FROM read_csv_auto('secret.csv')")

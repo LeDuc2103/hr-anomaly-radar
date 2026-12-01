@@ -2,6 +2,14 @@
 
 All notable changes to **HR Attendance & Payroll Anomaly Radar** are documented in this file (Keep a Changelog format).
 
+## [1.0.0] - 2026-11-27
+### Added
+- **Level 1 — Self-Service Client Onboarding & Decree 13 PII Masking (`src/etl/client_onboarding.py`):** Per-tenant isolated workspaces (`data/tenants/<tenant_id>/`), 1-file 4-sheet Excel upload OR 3–4 separate CSV/XLSX uploads, downloadable Vietnamese SME Excel template, irreversible SHA-256 PII pseudonymization (*ẩn danh tên nhân viên theo Nghị định 13/2023/NĐ-CP*), and 1-click Right-to-Erasure tenant purge.
+- **Level 2 — Vietnamese HRIS/Timekeeper Connectors & Approved OT/Leave Reconciliation (`src/etl/connectors.py`, `src/ml/detector.py`):** Presets for ZKTeco/Ronald Jack, Paradise HR, and MISA AMIS/VN Excel; optional `Approved_OT_Leave` sheet suppressing false-positive `phantom_ot` and `missing_punch`.
+- **Level 3 — Multi-Tenant FastAPI Service & On-Prem Auto-Sync Agent (`src/api/main.py`, `src/api/sync_connector.py`):** REST endpoints for Excel audit upload, incremental webhook sync, filtered anomalies, streaming `.xlsx` audit packs, tenant purge (`DELETE`), optional `X-API-Key` auth, and Paradise HR Read-Only SQL sync query template.
+- **Dashboard Multi-Tenant Switcher (`src/dashboard/app.py`):** Sidebar switcher between `Synthetic Demo` and any onboarded `Client Tenant`, plus new **Tab 0 (`🏢 Client Onboarding (L1–L3)`)**.
+- **Security Hardening v2 (`src/ai/text_to_sql.py`):** Blocked DuckDB file-reader functions (`READ_PARQUET`, `READ_CSV*`, `READ_JSON*`, `GLOB`, `LOAD`, `INSTALL`, `SET`) inside `validate_read_only_sql()`.
+
 ## [0.3.0] - 2026-11-27
 ### Added
 - **Vietnam Labor Code 2019 Payroll Engine:** `ADMIN`, `DAY_SHIFT`, and overnight `NIGHT_SHIFT` (`22:00–06:00` crossing midnight) shift pairing in DuckDB SQL; statutory 2026 holiday calendar (`vn_holidays.parquet`); `150%` weekday / `200%` Sunday / `300%` holiday OT multipliers; `+30%` night-shift allowance; `+20%` night-OT stacking; parameterized `standard_work_days` (*công chuẩn* 22/26).

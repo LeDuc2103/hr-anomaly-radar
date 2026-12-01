@@ -1,4 +1,4 @@
-"""Interactive 5-Tab Streamlit Dashboard for HR Attendance & Payroll Anomaly Radar."""
+"""Interactive 6-Tab Streamlit App: Level 1-3 Client Onboarding + Multi-Tenant HR & Payroll Anomaly Radar."""
 
 from __future__ import annotations
 
@@ -15,7 +15,18 @@ if str(ROOT) not in sys.path:
 
 from src.ai.explainer import _get_secret, generate_executive_brief, list_available_gemini_models
 from src.ai.text_to_sql import SAMPLE_QUESTIONS, generate_sql_from_question, run_safe_sql
-from src.config import GOLD_DIR, SILVER_DIR
+from src.api.sync_connector import PARADISE_HR_READONLY_QUERY
+from src.config import BRONZE_DIR, DB_PATH, GOLD_DIR, SILVER_DIR
+from src.etl.client_onboarding import (
+    build_client_excel_template_bytes,
+    get_tenant_paths,
+    list_tenants,
+    onboard_and_audit_client,
+    parse_multisheet_excel,
+    purge_tenant_workspace,
+    read_tabular_bytes,
+)
+from src.etl.connectors import CONNECTOR_PRESETS
 from src.etl.pipeline import (
     apply_scd2_change,
     ingest_incremental_logs,
@@ -45,44 +56,76 @@ def get_live_models() -> list[str]:
     return list_available_gemini_models()
 
 
-@st.cache_data(show_spinner=False)
-def load_marts() -> dict[str, pd.DataFrame]:
-    required = [
-        GOLD_DIR / "gold_anomalies.parquet",
-        GOLD_DIR / "dim_employee_scd2.parquet",
-        GOLD_DIR / "etl_run_history.parquet",
-    ]
-    needs_rebuild = not all(p.exists() for p in required)
-    if not needs_rebuild:
-        # Auto-upgrade older v0.2 Parquet files when new v0.3 VN payroll columns are missing
-        pay_cols = pd.read_parquet(GOLD_DIR / "gold_monthly_payroll_audit.parquet").columns
-        if "ot_pay_variance_vnd" not in pay_cols:
-            needs_rebuild = True
-    if needs_rebuild:
-        run_full_pipeline(employees=500, months=6, seed=42)
+def _resolve_workspace(workspace_key: str) -> dict[str, Path]:
+    if workspace_key == "demo":
+        return {"bronze": BRONZE_DIR, "silver": SILVER_DIR, "gold": GOLD_DIR, "db": DB_PATH}
+    return get_tenant_paths(workspace_key)
 
+
+@st.cache_data(show_spinner=False)
+def load_marts(workspace_key: str) -> dict[str, pd.DataFrame]:
+    ws = _resolve_workspace(workspace_key)
+    g_dir, s_dir = ws["gold"], ws["silver"]
+
+    if workspace_key == "demo":
+        required = [
+            g_dir / "gold_anomalies.parquet",
+            g_dir / "dim_employee_scd2.parquet",
+            g_dir / "etl_run_history.parquet",
+        ]
+        needs_rebuild = not all(p.exists() for p in required)
+        if not needs_rebuild:
+            pay_cols = pd.read_parquet(g_dir / "gold_monthly_payroll_audit.parquet").columns
+            if "ot_pay_variance_vnd" not in pay_cols:
+                needs_rebuild = True
+        if needs_rebuild:
+            run_full_pipeline(employees=500, months=6, seed=42)
+
+    metrics_path = g_dir / "gold_model_metrics.parquet"
     return {
-        "daily": pd.read_parquet(GOLD_DIR / "gold_daily_kpi.parquet"),
-        "payroll": pd.read_parquet(GOLD_DIR / "gold_monthly_payroll_audit.parquet"),
-        "anomalies": pd.read_parquet(GOLD_DIR / "gold_anomalies.parquet"),
-        "dq": pd.read_parquet(GOLD_DIR / "gold_data_quality_summary.parquet"),
-        "metrics": pd.read_parquet(GOLD_DIR / "gold_model_metrics.parquet"),
-        "quarantine": pd.read_parquet(SILVER_DIR / "silver_quarantine_logs.parquet"),
-        "scd2": pd.read_parquet(GOLD_DIR / "dim_employee_scd2.parquet"),
-        "runs": pd.read_parquet(GOLD_DIR / "etl_run_history.parquet"),
-        "watermarks": pd.read_parquet(GOLD_DIR / "etl_watermarks.parquet"),
+        "daily": pd.read_parquet(g_dir / "gold_daily_kpi.parquet"),
+        "payroll": pd.read_parquet(g_dir / "gold_monthly_payroll_audit.parquet"),
+        "anomalies": pd.read_parquet(g_dir / "gold_anomalies.parquet"),
+        "dq": pd.read_parquet(g_dir / "gold_data_quality_summary.parquet"),
+        "metrics": pd.read_parquet(metrics_path) if metrics_path.exists() else pd.DataFrame(),
+        "quarantine": pd.read_parquet(s_dir / "silver_quarantine_logs.parquet"),
+        "scd2": pd.read_parquet(g_dir / "dim_employee_scd2.parquet"),
+        "runs": pd.read_parquet(g_dir / "etl_run_history.parquet"),
+        "watermarks": pd.read_parquet(g_dir / "etl_watermarks.parquet"),
     }
 
 
 def main() -> None:
     st.title("🛡️ HR Attendance & Payroll Anomaly Radar")
     st.caption(
-        "Interactive **Data Engineering (DuckDB Medallion • Incremental • SCD2 • Schema Drift)** • "
-        "**Hybrid ML + XAI** • **Agentic Text-to-SQL & GenAI Copilot**"
+        "Vietnam SME Payroll Integrity Platform • **L1 Self-Service Upload & Decree 13 PII Masking** • "
+        "**L2 VN HRIS Connectors (ZKTeco/Paradise/MISA)** • **L3 Multi-Tenant FastAPI & Auto-Sync**"
     )
 
+    # ------------------------------------------------------------------
+    # Sidebar: Active Workspace Switcher (Demo vs Real Client Tenant)
+    # ------------------------------------------------------------------
+    st.sidebar.header("🏢 Active Workspace")
+    tenants = list_tenants()
+    ws_options = ["demo"] + tenants
+    default_ws = st.session_state.get("active_workspace", "demo")
+    if default_ws not in ws_options:
+        default_ws = "demo"
+
+    active_ws = st.sidebar.selectbox(
+        "Data Mode",
+        ws_options,
+        index=ws_options.index(default_ws),
+        format_func=lambda x: "🧪 Synthetic Demo (500 NV)" if x == "demo" else f"🏢 Client Tenant: {x}",
+    )
+    st.session_state["active_workspace"] = active_ws
+    ws_paths = _resolve_workspace(active_ws)
+
+    if active_ws != "demo":
+        st.sidebar.success(f"Auditing isolated client tenant **`{active_ws}`**")
+
     with st.spinner("Loading Gold analytics marts..."):
-        data = load_marts()
+        data = load_marts(active_ws)
 
     daily = data["daily"]
     payroll = data["payroll"]
@@ -95,12 +138,11 @@ def main() -> None:
     runs = data["runs"]
     watermarks = data["watermarks"]
 
-    # ------------------------------------------------------------------
-    # Sidebar: Filters + One-Click Excel Audit Export
-    # ------------------------------------------------------------------
+    # Sidebar Filters
+    st.sidebar.divider()
     st.sidebar.header("Filters")
-    depts = sorted(daily["department"].unique().tolist())
-    months = sorted(daily["year_month"].unique().tolist())
+    depts = sorted(daily["department"].unique().tolist()) if not daily.empty else []
+    months = sorted(daily["year_month"].unique().tolist()) if not daily.empty else []
     severities = ["Critical", "High", "Medium"]
     a_types = sorted(anomalies["anomaly_type"].unique().tolist()) if not anomalies.empty else []
 
@@ -109,14 +151,18 @@ def main() -> None:
     sel_sev = st.sidebar.multiselect("Severity", severities, default=severities)
     sel_types = st.sidebar.multiselect("Anomaly Type", a_types, default=a_types)
 
-    f_daily = daily[daily["department"].isin(sel_depts) & daily["year_month"].isin(sel_months)]
-    f_payroll = payroll[payroll["department"].isin(sel_depts) & payroll["year_month"].isin(sel_months)]
-    f_anom = anomalies[
-        anomalies["department"].isin(sel_depts)
-        & anomalies["year_month"].isin(sel_months)
-        & anomalies["severity"].isin(sel_sev)
-        & anomalies["anomaly_type"].isin(sel_types)
-    ]
+    f_daily = daily[daily["department"].isin(sel_depts) & daily["year_month"].isin(sel_months)] if not daily.empty else daily
+    f_payroll = payroll[payroll["department"].isin(sel_depts) & payroll["year_month"].isin(sel_months)] if not payroll.empty else payroll
+    f_anom = (
+        anomalies[
+            anomalies["department"].isin(sel_depts)
+            & anomalies["year_month"].isin(sel_months)
+            & anomalies["severity"].isin(sel_sev)
+            & anomalies["anomaly_type"].isin(sel_types)
+        ]
+        if not anomalies.empty
+        else anomalies
+    )
 
     st.sidebar.divider()
     st.sidebar.subheader("🤖 AI Engine Settings")
@@ -133,31 +179,36 @@ def main() -> None:
     st.sidebar.download_button(
         label="📥 Download Excel Audit Pack (.xlsx)",
         data=excel_bytes,
-        file_name="HR_Anomaly_Audit_Pack.xlsx",
+        file_name=f"{active_ws}_HR_Anomaly_Audit_Pack.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
 
-    if st.sidebar.button("🔄 Reset & Regenerate Data", use_container_width=True):
-        st.cache_data.clear()
-        with st.spinner("Running full Bronze -> Silver -> Gold -> ML pipeline..."):
-            run_full_pipeline(employees=500, months=6, seed=42)
-        st.rerun()
+    if active_ws == "demo":
+        if st.sidebar.button("🔄 Reset Synthetic Demo", use_container_width=True):
+            st.cache_data.clear()
+            with st.spinner("Running full Bronze -> Silver -> Gold -> ML pipeline..."):
+                run_full_pipeline(employees=500, months=6, seed=42)
+            st.rerun()
+    else:
+        if st.sidebar.button("🗑️ Purge Client Data (Decree 13)", use_container_width=True):
+            purge_tenant_workspace(active_ws)
+            st.session_state["active_workspace"] = "demo"
+            st.cache_data.clear()
+            st.rerun()
 
     # Top KPI Row
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Daily Attendance Records", f"{len(f_daily):,}")
-    c2.metric("Total OT Hours", f"{f_daily['ot_hours'].sum():,.1f} h")
-    c3.metric(
-        "Flagged Anomalies",
-        f"{len(f_anom):,}",
-        delta=f"{int((f_anom['severity'] == 'Critical').sum())} Critical",
-        delta_color="inverse",
-    )
-    c4.metric("Payroll Variance Exposure", f"{f_anom['impact_vnd'].sum() / 1e6:,.1f}M VND")
+    c2.metric("Total OT Hours", f"{f_daily['ot_hours'].sum():,.1f} h" if not f_daily.empty else "0.0 h")
+    crit_cnt = int((f_anom["severity"] == "Critical").sum()) if not f_anom.empty else 0
+    c3.metric("Flagged Anomalies", f"{len(f_anom):,}", delta=f"{crit_cnt} Critical", delta_color="inverse")
+    exp_m = (f_anom["impact_vnd"].sum() / 1e6) if not f_anom.empty else 0.0
+    c4.metric("Payroll Variance Exposure", f"{exp_m:,.2f}M VND")
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
+            "🏢 Client Onboarding (L1–L3)",
             "📊 Overview & What-If",
             "🚨 Anomaly XAI & Audit",
             "💬 AI Text-to-SQL",
@@ -167,124 +218,263 @@ def main() -> None:
     )
 
     # ------------------------------------------------------------------
-    # TAB 1: Executive Overview, OT Forecast & What-If Simulator
+    # TAB 0: Level 1, 2 & 3 Real Client Data Onboarding & Auto-Sync
+    # ------------------------------------------------------------------
+    with tab0:
+        st.subheader("🏢 Level 1 & 2: Upload Real Company Data (Isolated Tenant + Decree 13 PII Masking)")
+        st.caption(
+            "Upload your company's actual Excel/CSV exports from **ZKTeco / Ronald Jack**, **Paradise HR**, or **MISA AMIS**. "
+            "Data is stored in an isolated tenant folder and can be permanently purged anytime."
+        )
+
+        col_cfg, col_tpl = st.columns([1.6, 1])
+        with col_cfg:
+            c_t1, c_t2, c_t3 = st.columns(3)
+            tenant_input = c_t1.text_input("Company / Tenant ID", value="pilot_factory_vn")
+            std_days_opt = c_t2.selectbox("Công chuẩn (Std Days)", [26, 22, 24], index=0)
+            default_shift_opt = c_t3.selectbox("Default Shift", ["DAY_SHIFT", "ADMIN", "NIGHT_SHIFT"], index=0)
+
+            c_p1, c_p2 = st.columns(2)
+            preset_key = c_p1.selectbox(
+                "Level 2 HRIS / Timekeeper Connector",
+                list(CONNECTOR_PRESETS.keys()),
+                format_func=lambda k: CONNECTOR_PRESETS[k],
+            )
+            mask_pii = c_p2.checkbox(
+                "🔒 Pseudonymize Employee Names (Vietnam Decree 13/2023/NĐ-CP)",
+                value=True,
+                help="Replaces real full names with irreversible SHA-256 MASKED_XXXXXX IDs before storage or LLM calls.",
+            )
+
+        with col_tpl:
+            st.markdown("#### Quick Start Template")
+            st.caption("Contains 4 sheets (`Employees`, `Attendance`, `Payroll`, `Approved_OT_Leave`) with real VN scenarios (`dd/MM/yyyy`, overnight shift, Holiday 300% OT, buddy punch & fake night allowance).")
+            st.download_button(
+                "⬇️ Download Company Excel Template (.xlsx)",
+                data=build_client_excel_template_bytes(),
+                file_name="VN_SME_Company_Audit_Template.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
+
+        upload_mode = st.radio(
+            "Select Level 1 Upload Mode:",
+            ["📘 Single Multi-Sheet Excel Workbook (.xlsx — 3 or 4 sheets)", "📂 Separate Files (.xlsx or .csv — Employees, Attendance, Payroll, Approved OT/Leave)"],
+            horizontal=True,
+        )
+
+        if upload_mode.startswith("📘"):
+            wb_file = st.file_uploader("Upload Multi-Sheet Excel Workbook (.xlsx)", type=["xlsx", "xls"], key="client_wb")
+            if wb_file is not None:
+                try:
+                    sheets = parse_multisheet_excel(wb_file.getvalue())
+                    st.success(
+                        f"Parsed workbook cleanly: **{len(sheets['employees'])}** employees, "
+                        f"**{len(sheets['attendance'])}** punch logs, **{len(sheets['payroll'])}** payroll rows"
+                        + (f", **{len(sheets['approved'])}** approved OT/leave forms." if sheets["approved"] is not None else ".")
+                    )
+                    if st.button("🚀 Run Real Company Audit (Isolated Tenant)", type="primary", key="run_wb_audit"):
+                        with st.spinner(f"Running {CONNECTOR_PRESETS[preset_key]} -> DuckDB -> ML Audit..."):
+                            summary = onboard_and_audit_client(
+                                tenant_id=tenant_input,
+                                raw_employees=sheets["employees"],
+                                raw_attendance=sheets["attendance"],
+                                raw_payroll=sheets["payroll"],
+                                raw_approved=sheets.get("approved"),
+                                pseudonymize=mask_pii,
+                                default_std_days=int(std_days_opt),
+                                default_shift=default_shift_opt,
+                            )
+                        st.session_state["active_workspace"] = summary["tenant_id"]
+                        st.cache_data.clear()
+                        st.success(
+                            f"Audit complete for **`{summary['tenant_id']}`**! Flagged **{summary['flagged_anomalies']}** anomalies "
+                            f"(**{summary['critical_anomalies']} Critical**, exposure **{summary['payroll_exposure_vnd']:,.0f} VND**). "
+                            "Switching entire dashboard to this tenant now..."
+                        )
+                        st.rerun()
+                except Exception as err:
+                    st.error(f"Could not parse Excel workbook: {err}")
+        else:
+            u1, u2 = st.columns(2)
+            emp_up = u1.file_uploader("1. Employees & Salary (.xlsx / .csv)", type=["xlsx", "xls", "csv"], key="up_emp")
+            att_up = u2.file_uploader("2. Raw Timekeeper Logs (.xlsx / .csv)", type=["xlsx", "xls", "csv"], key="up_att")
+            u3, u4 = st.columns(2)
+            pay_up = u3.file_uploader("3. Monthly Payroll (.xlsx / .csv)", type=["xlsx", "xls", "csv"], key="up_pay")
+            app_up = u4.file_uploader("4. Approved OT & Leave (Optional — cuts false positives)", type=["xlsx", "xls", "csv"], key="up_app")
+
+            if emp_up and att_up and pay_up:
+                if st.button("🚀 Run Real Company Audit (3-4 Files)", type="primary", key="run_sep_audit"):
+                    try:
+                        emp_df = read_tabular_bytes(emp_up.getvalue(), emp_up.name)
+                        att_df = read_tabular_bytes(att_up.getvalue(), att_up.name)
+                        pay_df = read_tabular_bytes(pay_up.getvalue(), pay_up.name)
+                        app_df = read_tabular_bytes(app_up.getvalue(), app_up.name) if app_up else None
+                        with st.spinner("Normalizing columns, applying PII gate & running DuckDB + ML audit..."):
+                            summary = onboard_and_audit_client(
+                                tenant_id=tenant_input,
+                                raw_employees=emp_df,
+                                raw_attendance=att_df,
+                                raw_payroll=pay_df,
+                                raw_approved=app_df,
+                                pseudonymize=mask_pii,
+                                default_std_days=int(std_days_opt),
+                                default_shift=default_shift_opt,
+                            )
+                        st.session_state["active_workspace"] = summary["tenant_id"]
+                        st.cache_data.clear()
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Onboarding failed: {err}")
+
+        st.divider()
+        st.subheader("🔌 Level 3: Multi-Tenant REST API & Automated On-Premises HRIS Sync")
+        api_left, api_right = st.columns(2)
+        with api_left:
+            st.markdown("**FastAPI Multi-Tenant Endpoints (`src/api/main.py`):**")
+            st.code(
+                "# Start multi-tenant API server\n"
+                "uvicorn src.api.main:app --host 0.0.0.0 --port 8000\n\n"
+                "# Upload company Excel workbook (with Decree 13 PII masking)\n"
+                "curl -X POST 'http://localhost:8000/api/v1/tenants/factory_abc/audit/upload?pseudonymize_pii=true' \\\n"
+                "  -H 'X-API-Key: <RADAR_API_KEY>' \\\n"
+                "  -F 'file=@VN_SME_Company_Audit_Template.xlsx'\n\n"
+                "# Push automated daily attendance batch via Webhook\n"
+                "python -m src.api.sync_connector --file daily_zkteco.csv --tenant factory_abc --api-url http://localhost:8000\n\n"
+                "# Download formatted Excel Audit Pack or Purge tenant (Decree 13)\n"
+                "GET    /api/v1/tenants/{tenant_id}/anomalies\n"
+                "GET    /api/v1/tenants/{tenant_id}/report/excel\n"
+                "DELETE /api/v1/tenants/{tenant_id}",
+                language="bash",
+            )
+        with api_right:
+            st.markdown("**Paradise HR / SQL Server Read-Only Sync Query (`src/api/sync_connector.py`):**")
+            st.caption("Runs on-premise with zero PII (no employee names/CCCD transmitted) and pushes only new punches past the watermark:")
+            st.code(PARADISE_HR_READONLY_QUERY, language="sql")
+
+    # ------------------------------------------------------------------
+    # TAB 1: Executive Overview, VN Labor Code Breakdown & What-If Simulator
     # ------------------------------------------------------------------
     with tab1:
-        col_left, col_right = st.columns(2)
-        with col_left:
-            ot_trend = (
-                f_daily.groupby(["year_month", "department"], as_index=False)["ot_hours"]
-                .sum()
-                .sort_values("year_month")
-            )
-            fig_ot = px.line(
-                ot_trend,
-                x="year_month",
-                y="ot_hours",
-                color="department",
-                markers=True,
-                title="Monthly Overtime Trend by Department",
-                labels={"year_month": "Month", "ot_hours": "OT Hours"},
-            )
-            st.plotly_chart(fig_ot, use_container_width=True)
+        if f_daily.empty:
+            st.info("No attendance records match current filters.")
+        else:
+            col_left, col_right = st.columns(2)
+            with col_left:
+                ot_trend = (
+                    f_daily.groupby(["year_month", "department"], as_index=False)["ot_hours"]
+                    .sum()
+                    .sort_values("year_month")
+                )
+                fig_ot = px.line(
+                    ot_trend,
+                    x="year_month",
+                    y="ot_hours",
+                    color="department",
+                    markers=True,
+                    title="Monthly Overtime Trend by Department",
+                    labels={"year_month": "Month", "ot_hours": "OT Hours"},
+                )
+                st.plotly_chart(fig_ot, use_container_width=True)
 
-        with col_right:
-            day_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
-            heat_df = (
-                f_daily[f_daily["day_of_week"].isin(day_order)]
-                .groupby(["department", "day_of_week"], as_index=False)["late_minutes"]
-                .mean()
-            )
-            heat_pivot = (
-                heat_df.pivot(index="department", columns="day_of_week", values="late_minutes")
-                .reindex(columns=day_order)
-                .fillna(0)
-            )
-            fig_heat = px.imshow(
-                heat_pivot,
-                text_auto=".1f",
-                color_continuous_scale="Blues",
-                title="Average Late Minutes Heatmap (Department × Weekday)",
-                labels={"color": "Avg Late (min)"},
-            )
-            st.plotly_chart(fig_heat, use_container_width=True)
+            with col_right:
+                day_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+                heat_df = (
+                    f_daily[f_daily["day_of_week"].isin(day_order)]
+                    .groupby(["department", "day_of_week"], as_index=False)["late_minutes"]
+                    .mean()
+                )
+                if not heat_df.empty:
+                    heat_pivot = (
+                        heat_df.pivot(index="department", columns="day_of_week", values="late_minutes")
+                        .reindex(columns=day_order)
+                        .fillna(0)
+                    )
+                    fig_heat = px.imshow(
+                        heat_pivot,
+                        text_auto=".1f",
+                        color_continuous_scale="Blues",
+                        title="Average Late Minutes Heatmap (Department × Weekday)",
+                        labels={"color": "Avg Late (min)"},
+                    )
+                    st.plotly_chart(fig_heat, use_container_width=True)
 
-        st.divider()
-        st.subheader("🇻🇳 Vietnam Labor Code 2019 Breakdown (OT 150% / 200% / 300% & Night Shift +30%)")
-        vn_ot = (
-            f_payroll.groupby("department", as_index=False)
-            .agg(
-                weekday_150=("weekday_ot_150_hours", "sum"),
-                sunday_200=("sunday_ot_200_hours", "sum"),
-                holiday_300=("holiday_ot_300_hours", "sum"),
-                night_shift_hrs=("calc_night_regular_hours", "sum"),
+            st.divider()
+            st.subheader("🇻🇳 Vietnam Labor Code 2019 Breakdown (OT 150% / 200% / 300% & Night Shift +30%)")
+            vn_ot = (
+                f_payroll.groupby("department", as_index=False)
+                .agg(
+                    weekday_150=("weekday_ot_150_hours", "sum"),
+                    sunday_200=("sunday_ot_200_hours", "sum"),
+                    holiday_300=("holiday_ot_300_hours", "sum"),
+                    night_shift_hrs=("calc_night_regular_hours", "sum"),
+                )
+                .melt(id_vars="department", var_name="category", value_name="hours")
             )
-            .melt(id_vars="department", var_name="category", value_name="hours")
-        )
-        fig_vn = px.bar(
-            vn_ot,
-            x="department",
-            y="hours",
-            color="category",
-            barmode="group",
-            title="Hours by Legal Rate Category & Department",
-            labels={"hours": "Hours", "category": "Labor Code Category"},
-        )
-        st.plotly_chart(fig_vn, use_container_width=True)
-
-        st.divider()
-        st.subheader("🎛️ Interactive What-If Policy Simulator & 3-Month OT Cost Forecast")
-        sim_col, fc_col = st.columns([1.15, 1])
-
-        with sim_col:
-            s1, s2, s3 = st.columns(3)
-            ot_cap = s1.slider("Daily OT Cap (hours)", min_value=1.0, max_value=4.0, value=2.0, step=0.5)
-            block_pct = s2.slider("Block Payroll Mismatch (%)", min_value=0, max_value=100, value=90, step=10)
-            late_pct = s3.slider("Reduce Chronic Lateness (%)", min_value=0, max_value=100, value=50, step=10)
-
-            sim = simulate_policy_savings(
-                f_daily,
-                f_payroll,
-                ot_cap_hours=ot_cap,
-                mismatch_block_pct=float(block_pct),
-                lateness_reduction_pct=float(late_pct),
+            fig_vn = px.bar(
+                vn_ot,
+                x="department",
+                y="hours",
+                color="category",
+                barmode="group",
+                title="Hours by Legal Rate Category & Department",
+                labels={"hours": "Hours", "category": "Labor Code Category"},
             )
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Est. Monthly Savings", f"{sim['monthly_total_savings_m']:,.2f}M VND")
-            m2.metric("Est. Annual Savings", f"{sim['annual_total_savings_m']:,.1f}M VND")
-            m3.metric("OT Hours Cut / Month", f"{sim['excess_ot_hours_cut']:,.1f} h")
+            st.plotly_chart(fig_vn, use_container_width=True)
 
-            sav_df = pd.DataFrame(
-                [
-                    {"Lever": "OT Cap Control", "Monthly Savings (M VND)": sim["ot_cap_savings_m"]},
-                    {"Lever": "Payroll Mismatch Block", "Monthly Savings (M VND)": sim["mismatch_savings_m"]},
-                    {"Lever": "Lateness Recovery", "Monthly Savings (M VND)": sim["lateness_savings_m"]},
-                ]
-            )
-            fig_sav = px.bar(
-                sav_df,
-                x="Lever",
-                y="Monthly Savings (M VND)",
-                color="Lever",
-                text_auto=".2f",
-                title="Projected Monthly Savings Breakdown (Million VND)",
-            )
-            fig_sav.update_layout(showlegend=False)
-            st.plotly_chart(fig_sav, use_container_width=True)
+            st.divider()
+            st.subheader("🎛️ Interactive What-If Policy Simulator & 3-Month OT Cost Forecast")
+            sim_col, fc_col = st.columns([1.15, 1])
 
-        with fc_col:
-            fc_df = forecast_ot_cost(f_payroll, months_ahead=3)
-            fig_fc = px.line(
-                fc_df,
-                x="year_month",
-                y="ot_cost_m_vnd",
-                color="series",
-                markers=True,
-                color_discrete_map={"Actual": "#38BDF8", "Forecast": "#F59E0B"},
-                title="Monthly Paid OT Cost: Actual vs 3-Month Linear Forecast (M VND)",
-                labels={"year_month": "Month", "ot_cost_m_vnd": "OT Cost (M VND)"},
-            )
-            st.plotly_chart(fig_fc, use_container_width=True)
+            with sim_col:
+                s1, s2, s3 = st.columns(3)
+                ot_cap = s1.slider("Daily OT Cap (hours)", min_value=1.0, max_value=4.0, value=2.0, step=0.5)
+                block_pct = s2.slider("Block Payroll Mismatch (%)", min_value=0, max_value=100, value=90, step=10)
+                late_pct = s3.slider("Reduce Chronic Lateness (%)", min_value=0, max_value=100, value=50, step=10)
+
+                sim = simulate_policy_savings(
+                    f_daily,
+                    f_payroll,
+                    ot_cap_hours=ot_cap,
+                    mismatch_block_pct=float(block_pct),
+                    lateness_reduction_pct=float(late_pct),
+                )
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Est. Monthly Savings", f"{sim['monthly_total_savings_m']:,.2f}M VND")
+                m2.metric("Est. Annual Savings", f"{sim['annual_total_savings_m']:,.1f}M VND")
+                m3.metric("OT Hours Cut / Month", f"{sim['excess_ot_hours_cut']:,.1f} h")
+
+                sav_df = pd.DataFrame(
+                    [
+                        {"Lever": "OT Cap Control", "Monthly Savings (M VND)": sim["ot_cap_savings_m"]},
+                        {"Lever": "Payroll Mismatch Block", "Monthly Savings (M VND)": sim["mismatch_savings_m"]},
+                        {"Lever": "Lateness Recovery", "Monthly Savings (M VND)": sim["lateness_savings_m"]},
+                    ]
+                )
+                fig_sav = px.bar(
+                    sav_df,
+                    x="Lever",
+                    y="Monthly Savings (M VND)",
+                    color="Lever",
+                    text_auto=".2f",
+                    title="Projected Monthly Savings Breakdown (Million VND)",
+                )
+                fig_sav.update_layout(showlegend=False)
+                st.plotly_chart(fig_sav, use_container_width=True)
+
+            with fc_col:
+                fc_df = forecast_ot_cost(f_payroll, months_ahead=3)
+                fig_fc = px.line(
+                    fc_df,
+                    x="year_month",
+                    y="ot_cost_m_vnd",
+                    color="series",
+                    markers=True,
+                    color_discrete_map={"Actual": "#38BDF8", "Forecast": "#F59E0B"},
+                    title="Monthly Paid OT Cost: Actual vs 3-Month Linear Forecast (M VND)",
+                    labels={"year_month": "Month", "ot_cost_m_vnd": "OT Cost (M VND)"},
+                )
+                st.plotly_chart(fig_fc, use_container_width=True)
 
     # ------------------------------------------------------------------
     # TAB 2: Anomaly Radar, Explainable AI (XAI) & Auditor Verdict Workflow
@@ -312,7 +502,7 @@ def main() -> None:
 
         with right:
             st.subheader("🤖 GenAI Audit Copilot")
-            scope = ", ".join(sel_depts) if len(sel_depts) <= 2 else f"{len(sel_depts)} Departments"
+            scope = f"{active_ws} ({len(sel_depts)} Departments)"
             if st.button("Generate Executive Audit Brief", type="primary"):
                 with st.spinner(f"Analyzing anomalies with {selected_model}..."):
                     brief, mode = generate_executive_brief(f_anom, scope_label=scope, model_override=selected_model)
@@ -366,44 +556,44 @@ def main() -> None:
                     note = st.text_input("Auditor Note", placeholder="e.g., Verified CCTV gate log, escalated to HRBP")
                     submitted = st.form_submit_button("💾 Save Decision to DuckDB", type="primary")
                     if submitted:
-                        save_audit_decision(chosen_id, verdict, note)
+                        save_audit_decision(chosen_id, verdict, note, db_path=ws_paths["db"])
                         st.success(f"Saved verdict **{verdict}** for `{chosen_id}` in DuckDB.")
 
-        decisions_df = load_audit_decisions()
-        display_anom = f_anom.merge(
-            decisions_df[["alert_id", "decision", "auditor_note"]], on="alert_id", how="left"
-        )
-        display_anom["decision"] = display_anom["decision"].fillna("Pending")
+            decisions_df = load_audit_decisions(db_path=ws_paths["db"])
+            display_anom = f_anom.merge(
+                decisions_df[["alert_id", "decision", "auditor_note"]], on="alert_id", how="left"
+            )
+            display_anom["decision"] = display_anom["decision"].fillna("Pending")
 
-        st.subheader("Priority Anomaly Queue")
-        st.dataframe(
-            display_anom[
-                [
-                    "alert_id",
-                    "decision",
-                    "employee_id",
-                    "full_name",
-                    "department",
-                    "work_date",
-                    "anomaly_type",
-                    "severity",
-                    "risk_score",
-                    "impact_vnd",
-                    "evidence",
-                ]
-            ],
-            use_container_width=True,
-            hide_index=True,
-        )
+            st.subheader("Priority Anomaly Queue")
+            st.dataframe(
+                display_anom[
+                    [
+                        "alert_id",
+                        "decision",
+                        "employee_id",
+                        "full_name",
+                        "department",
+                        "work_date",
+                        "anomaly_type",
+                        "severity",
+                        "risk_score",
+                        "impact_vnd",
+                        "evidence",
+                    ]
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
 
     # ------------------------------------------------------------------
-    # TAB 3: Interactive AI Text-to-SQL Analyst (with SQL Guardrail)
+    # TAB 3: Interactive AI Text-to-SQL Analyst (Scoped to Active Workspace!)
     # ------------------------------------------------------------------
     with tab3:
-        st.subheader("💬 Agentic Text-to-SQL Analyst (Read-Only DuckDB Guardrail)")
+        st.subheader("💬 Agentic Text-to-SQL Analyst (Hardened Read-Only DuckDB Guardrail)")
         st.caption(
-            "Ask questions in **English or Vietnamese** — AI converts them to safe read-only DuckDB SQL, "
-            "executes against Gold Parquet marts, and auto-charts the result. Try typing `DROP TABLE` to test the SQL Guardrail!"
+            f"Querying workspace **`{active_ws}`** — AI converts English or Vietnamese questions into safe read-only DuckDB SQL. "
+            "Blocks DDL/DML, stacked `;`, and file-reader functions (`read_csv`, `read_parquet`)."
         )
 
         st.markdown("**Quick Questions:**")
@@ -411,18 +601,28 @@ def main() -> None:
         for idx, sample_q in enumerate(SAMPLE_QUESTIONS):
             if q_cols[idx % 3].button(sample_q, key=f"sample_q_{idx}", use_container_width=True):
                 st.session_state["nl_question"] = sample_q
-                sql_gen, engine_lbl = generate_sql_from_question(sample_q, model_override=selected_model)
+                sql_gen, engine_lbl = generate_sql_from_question(
+                    sample_q,
+                    model_override=selected_model,
+                    gold_dir=ws_paths["gold"],
+                    silver_dir=ws_paths["silver"],
+                )
                 st.session_state["sql_editor"] = sql_gen
                 st.session_state["sql_engine"] = engine_lbl
 
         question = st.text_input(
             "Ask a natural-language question:",
             value=st.session_state.get("nl_question", SAMPLE_QUESTIONS[0]),
-            placeholder="e.g., Top 10 nhân viên lệch lương cao nhất hoặc Total OT hours by department",
+            placeholder="e.g., Top 10 nhân viên lệch lương cao nhất hoặc OT 150/200/300% theo phòng ban",
         )
 
         if st.button("✨ Generate SQL from Question", type="primary"):
-            sql_gen, engine_lbl = generate_sql_from_question(question, model_override=selected_model)
+            sql_gen, engine_lbl = generate_sql_from_question(
+                question,
+                model_override=selected_model,
+                gold_dir=ws_paths["gold"],
+                silver_dir=ws_paths["silver"],
+            )
             st.session_state["nl_question"] = question
             st.session_state["sql_editor"] = sql_gen
             st.session_state["sql_engine"] = engine_lbl
@@ -435,15 +635,14 @@ def main() -> None:
         if "sql_engine" in st.session_state:
             st.caption(f"Generator: **{st.session_state['sql_engine']}**")
 
-        sql_text = st.text_area("Editable DuckDB SQL (Read-Only Guardrail Active):", value=default_sql, height=220)
+        sql_text = st.text_area("Editable DuckDB SQL (Read-Only Guardrail v2 Active):", value=default_sql, height=220)
 
         if st.button("▶️ Execute Safe SQL"):
             try:
-                safe_sql, res_df = run_safe_sql(sql_text)
+                safe_sql, res_df = run_safe_sql(sql_text, gold_dir=ws_paths["gold"], silver_dir=ws_paths["silver"])
                 st.success(f"Executed safely ({len(res_df):,} rows returned).")
                 st.dataframe(res_df, use_container_width=True, hide_index=True)
 
-                # Auto-chart if result has >=1 categorical/string col and >=1 numeric col
                 num_cols = res_df.select_dtypes(include="number").columns.tolist()
                 cat_cols = [c for c in res_df.columns if c not in num_cols]
                 if not res_df.empty and num_cols and cat_cols:
@@ -469,8 +668,7 @@ def main() -> None:
         with de_left:
             st.subheader("📤 Incremental Ingestion & Schema Drift Auto-Mapper")
             st.caption(
-                "Upload a new CSV with renamed columns (e.g. `emp_code`, `scan_datetime`, `io_flag`). "
-                "The pipeline auto-maps drifted columns, filters rows newer than the watermark, and refreshes Gold + ML."
+                f"Appends incremental punches to active workspace **`{active_ws}`** strictly past `etl_watermarks`."
             )
             dl1, dl2 = st.columns(2)
             dl1.download_button(
@@ -488,7 +686,7 @@ def main() -> None:
                 use_container_width=True,
             )
 
-            uploaded = st.file_uploader("Upload Attendance CSV", type=["csv"])
+            uploaded = st.file_uploader("Upload Incremental Attendance CSV", type=["csv"], key="inc_csv")
             if uploaded is not None:
                 raw_up = pd.read_csv(uploaded)
                 st.markdown(f"**Uploaded preview:** `{len(raw_up)}` rows × `{len(raw_up.columns)}` columns")
@@ -513,14 +711,19 @@ def main() -> None:
                 if st.button("🚀 Run Incremental Ingestion (Watermark)", type="primary"):
                     mapped_df = apply_schema_mapping(raw_up, confirmed_map)
                     with st.spinner("Ingesting incremental rows & refreshing Gold + ML..."):
-                        res = ingest_incremental_logs(mapped_df)
+                        res = ingest_incremental_logs(
+                            mapped_df,
+                            bronze_dir=ws_paths["bronze"],
+                            silver_dir=ws_paths["silver"],
+                            gold_dir=ws_paths["gold"],
+                            db_path=ws_paths["db"],
+                        )
                         if res["status"] == "INGESTED":
-                            detect_anomalies()
+                            detect_anomalies(gold_dir=ws_paths["gold"], bronze_dir=ws_paths["bronze"])
                             st.cache_data.clear()
                     if res["status"] == "INGESTED":
                         st.success(
-                            f"Ingested **{res['accepted_rows']}** new rows (skipped **{res['skipped_old_rows']}** older than watermark). "
-                            f"New total raw logs: **{res['new_total_raw_logs']:,}** | Clean rate: **{res['clean_rate_pct']}%**."
+                            f"Ingested **{res['accepted_rows']}** new rows (skipped **{res['skipped_old_rows']}** older than watermark)."
                         )
                         st.rerun()
                     else:
@@ -535,60 +738,60 @@ def main() -> None:
                 "SCD Type 2 automatically closes the previous version (`is_current=False`) and opens version N+1."
             )
             emp_list = sorted(scd2["employee_id"].unique().tolist())
-            sel_emp = st.selectbox("Select Employee ID:", emp_list, index=0)
-            emp_hist = scd2[scd2["employee_id"] == sel_emp].sort_values("version_num")
-            curr_emp = emp_hist[emp_hist["is_current"] == True].iloc[-1]  # noqa: E712
+            if emp_list:
+                sel_emp = st.selectbox("Select Employee ID:", emp_list, index=0)
+                emp_hist = scd2[scd2["employee_id"] == sel_emp].sort_values("version_num")
+                curr_emp = emp_hist[emp_hist["is_current"] == True].iloc[-1]  # noqa: E712
 
-            with st.form("scd2_form"):
-                new_dept = st.selectbox(
-                    "New Department",
-                    depts,
-                    index=depts.index(curr_emp["department"]) if curr_emp["department"] in depts else 0,
-                )
-                new_sal = st.number_input(
-                    "New Base Salary (VND)",
-                    min_value=8_000_000,
-                    max_value=80_000_000,
-                    value=int(curr_emp["base_salary_vnd"]) + 3_000_000,
-                    step=500_000,
-                )
-                eff_date = st.date_input("Effective Date", value=pd.Timestamp("2026-10-01").date())
-                reason = st.text_input("Change Reason", value="ANNUAL_PROMOTION")
-                apply_btn = st.form_submit_button("✨ Apply SCD Type 2 Change", type="primary")
-                if apply_btn:
-                    apply_scd2_change(
-                        employee_id=sel_emp,
-                        new_department=new_dept,
-                        new_base_salary_vnd=int(new_sal),
-                        effective_date=str(eff_date),
-                        change_reason=reason,
+                with st.form("scd2_form"):
+                    dept_choices = sorted(set(depts + [str(curr_emp["department"])]))
+                    new_dept = st.selectbox("New Department", dept_choices, index=dept_choices.index(str(curr_emp["department"])))
+                    new_sal = st.number_input(
+                        "New Base Salary (VND)",
+                        min_value=5_000_000,
+                        max_value=120_000_000,
+                        value=int(curr_emp["base_salary_vnd"]) + 3_000_000,
+                        step=500_000,
                     )
-                    st.cache_data.clear()
-                    st.success(f"Applied SCD2 version update for `{sel_emp}`!")
-                    st.rerun()
+                    eff_date = st.date_input("Effective Date", value=pd.Timestamp("2026-10-01").date())
+                    reason = st.text_input("Change Reason", value="ANNUAL_PROMOTION")
+                    apply_btn = st.form_submit_button("✨ Apply SCD Type 2 Change", type="primary")
+                    if apply_btn:
+                        apply_scd2_change(
+                            employee_id=sel_emp,
+                            new_department=new_dept,
+                            new_base_salary_vnd=int(new_sal),
+                            effective_date=str(eff_date),
+                            change_reason=reason,
+                            db_path=ws_paths["db"],
+                            gold_dir=ws_paths["gold"],
+                        )
+                        st.cache_data.clear()
+                        st.success(f"Applied SCD2 version update for `{sel_emp}`!")
+                        st.rerun()
 
-            st.markdown(f"**Version History for `{sel_emp}`:**")
-            st.dataframe(
-                emp_hist[
-                    [
-                        "version_num",
-                        "department",
-                        "base_salary_vnd",
-                        "effective_from",
-                        "effective_to",
-                        "is_current",
-                        "change_reason",
-                    ]
-                ],
-                use_container_width=True,
-                hide_index=True,
-            )
+                st.markdown(f"**Version History for `{sel_emp}`:**")
+                st.dataframe(
+                    emp_hist[
+                        [
+                            "version_num",
+                            "department",
+                            "base_salary_vnd",
+                            "effective_from",
+                            "effective_to",
+                            "is_current",
+                            "change_reason",
+                        ]
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
     # ------------------------------------------------------------------
     # TAB 5: Pipeline Observability, Watermarks & ML Model Quality
     # ------------------------------------------------------------------
     with tab5:
-        st.subheader("Medallion ETL Data Quality Gates (Bronze → Silver → Gold)")
+        st.subheader(f"Medallion ETL Data Quality Gates — Workspace `{active_ws}`")
         q1, q2, q3, q4 = st.columns(4)
         q1.metric("Raw Punch Logs", f"{int(dq['total_raw_logs']):,}")
         q2.metric("Quarantined Rows", f"{int(dq['quarantined_rows']):,}")
@@ -600,15 +803,18 @@ def main() -> None:
             st.markdown("#### Active ETL Watermarks")
             st.dataframe(watermarks, use_container_width=True, hide_index=True)
 
-            q_break = quarantine.groupby("reject_reason", as_index=False).size().rename(columns={"size": "rows"})
-            fig_q = px.bar(
-                q_break,
-                x="reject_reason",
-                y="rows",
-                title="Quarantined Records by Reject Reason",
-                color="reject_reason",
-            )
-            st.plotly_chart(fig_q, use_container_width=True)
+            if not quarantine.empty:
+                q_break = quarantine.groupby("reject_reason", as_index=False).size().rename(columns={"size": "rows"})
+                fig_q = px.bar(
+                    q_break,
+                    x="reject_reason",
+                    y="rows",
+                    title="Quarantined Records by Reject Reason",
+                    color="reject_reason",
+                )
+                st.plotly_chart(fig_q, use_container_width=True)
+            else:
+                st.success("Zero quarantined rows in this workspace.")
 
         with obs2:
             st.markdown("#### Pipeline Run History & Stage Latency (ms)")
@@ -637,6 +843,8 @@ def main() -> None:
             st.markdown("#### Hybrid ML Evaluation vs Synthetic Ground Truth")
             if not metrics.empty:
                 st.dataframe(metrics, use_container_width=True, hide_index=True)
+            else:
+                st.info("Real client workspace (no synthetic ground-truth labels).")
 
 
 if __name__ == "__main__":

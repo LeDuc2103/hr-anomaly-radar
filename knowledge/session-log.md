@@ -4,6 +4,20 @@
 
 ---
 
+## 2026-11-27 — `v1.0` All 3 Levels of Real Client Ingestion (L1 Onboarding, L2 VN Connectors, L3 Multi-Tenant FastAPI)
+- **Focus / Roles:** `02-data-engineer`, `03-ml-xai-engineer`, `05-backend-api-engineer`, `06-frontend-dashboard-engineer`, `09-devops-security-engineer`, `08-qa-test-engineer`
+- **What Was Done:**
+  - **Level 1 (`src/etl/client_onboarding.py`):** Built isolated per-tenant workspaces (`data/tenants/<tenant_id>/`), 1-file 4-sheet Excel upload & 3–4 separate CSV/XLSX upload, downloadable Vietnamese SME Excel template, Vietnam Decree 13/2023 PII pseudonymization (`MASKED_XXXXXX`), and Right-to-Erasure tenant purge.
+  - **Level 2 (`src/etl/connectors.py`, `src/ml/detector.py`):** Built Vietnamese HRIS/timekeeper column mappers (ZKTeco/Ronald Jack, Paradise HR, MISA AMIS/VN Excel) and integrated optional `Approved_OT_Leave` false-positive suppression for `phantom_ot` and `missing_punch`.
+  - **Level 3 (`src/api/main.py`, `src/api/sync_connector.py`):** Built Multi-Tenant FastAPI REST service (Excel upload, incremental webhook sync, filtered anomaly query, streaming `.xlsx` download, Decree 13 `DELETE` purge, optional `X-API-Key`) and on-prem Paradise HR Read-Only SQL sync agent.
+  - **UI & Security (`src/dashboard/app.py`, `src/ai/text_to_sql.py`):** Added 6th tab (`🏢 Client Onboarding (L1–L3)`), Sidebar Workspace Switcher (`Demo` vs `Client Tenant`) scoped across all 6 tabs, and SQL Guardrail v2 blocking `READ_PARQUET`/`READ_CSV*`/`READ_JSON*`/`GLOB`/`LOAD`/`INSTALL`/`SET`.
+- **Decisions & Rationale:**
+  - Per-tenant DuckDB + Parquet folders under `data/tenants/<tid>/` (gitignored) — *Why:* Gives hard filesystem isolation and instant 1-command Decree 13 erasure without needing a managed database server during SME pilots.
+- **Verification:** `pytest -v` (5/5 tests passed, including full L1/L2 Decree 13 + Approved OT suppression test, full L3 FastAPI TestClient lifecycle test, VN Labor Code boundary math test, and SQL Guardrail v2 tests).
+- **Next Recommended Step:** Push `v1.0` to GitHub/Streamlit Cloud, then build `v1.1` Vietnamese/English UI toggle (`P1-4`) and Docker Compose bundle (`P1-5`) for on-prem factory pilots.
+
+---
+
 ## 2026-11-27 — `v0.3` Vietnam Labor Code 2019 Payroll Compliance Engine
 - **Focus / Roles:** `04-vn-payroll-expert`, `02-data-engineer`, `03-ml-xai-engineer`, `06-frontend-dashboard-engineer`, `07-genai-text2sql-engineer`, `08-qa-test-engineer`
 - **What Was Done:**

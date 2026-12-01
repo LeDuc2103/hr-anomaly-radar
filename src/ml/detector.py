@@ -31,6 +31,21 @@ def detect_anomalies(
     daily = pd.read_parquet(g_dir / "gold_daily_kpi.parquet")
     payroll = pd.read_parquet(g_dir / "gold_monthly_payroll_audit.parquet")
 
+    # Optional Level 2 Approved OT & Leave Requests (suppresses operational false positives!)
+    approved_ot_map: dict[tuple[str, object], float] = {}
+    approved_leave_set: set[tuple[str, object]] = set()
+    approved_path = b_dir / "approved_ot_leave.parquet"
+    if approved_path.exists():
+        app_df = pd.read_parquet(approved_path)
+        if not app_df.empty:
+            app_df["work_date"] = pd.to_datetime(app_df["work_date"]).dt.date
+            for r in app_df.itertuples(index=False):
+                key = (str(r.employee_id), r.work_date)
+                if float(r.approved_ot_hours) > 0:
+                    approved_ot_map[key] = max(approved_ot_map.get(key, 0.0), float(r.approved_ot_hours))
+                if str(r.leave_type).strip():
+                    approved_leave_set.add(key)
+
     # ------------------------------------------------------------------
     # 1. Daily Attendance Isolation Forest + Business Rules
     # ------------------------------------------------------------------
@@ -68,13 +83,17 @@ def detect_anomalies(
             }
         )
 
-    # Scenario 2: Phantom OT spike (weekday only; avoids false positives on legitimate 8h Sunday/Holiday OT)
+    # Scenario 2: Phantom OT spike (weekday only; suppressed if covered by Approved OT Request)
     ot_mask = (
         (daily["day_type"] == "WEEKDAY")
         & (daily["ot_hours"] >= 3.5)
         & ((daily["ot_zscore"] >= 2.0) | (daily["ml_pred"] == -1))
     )
     for row in daily[ot_mask].itertuples(index=False):
+        w_date = pd.Timestamp(row.work_date).date()
+        approved_h = approved_ot_map.get((str(row.employee_id), w_date), 0.0)
+        if approved_h > 0 and row.ot_hours <= approved_h + 0.5:
+            continue
         score = round(min(97.0, 76.0 + min(15.0, row.ot_zscore * 3.0) + 0.06 * row.ml_score_norm), 1)
         alerts.append(
             {
@@ -82,7 +101,7 @@ def detect_anomalies(
                 "full_name": row.full_name,
                 "department": row.department,
                 "home_site": row.home_site,
-                "work_date": pd.Timestamp(row.work_date).date(),
+                "work_date": w_date,
                 "year_month": row.year_month,
                 "anomaly_type": "phantom_ot",
                 "risk_score": score,
@@ -91,14 +110,17 @@ def detect_anomalies(
                 "impact_vnd": 0.0,
                 "evidence": (
                     f"Weekday OT spiked to {row.ot_hours:.1f}h ({row.shift_code}) vs personal avg "
-                    f"{row.emp_avg_ot:.1f}h (Z-score: {row.ot_zscore:.2f})."
+                    f"{row.emp_avg_ot:.1f}h (Z-score: {row.ot_zscore:.2f}; no matching approved OT form)."
                 ),
             }
         )
 
-    # Scenario 3: Missing IN/OUT punch
+    # Scenario 3: Missing IN/OUT punch (suppressed if covered by Approved Leave Request)
     miss_df = daily[daily["is_missing_punch"] == True]  # noqa: E712
     for row in miss_df.itertuples(index=False):
+        w_date = pd.Timestamp(row.work_date).date()
+        if (str(row.employee_id), w_date) in approved_leave_set:
+            continue
         score = round(min(84.0, 70.0 + 0.10 * row.ml_score_norm), 1)
         alerts.append(
             {
@@ -106,7 +128,7 @@ def detect_anomalies(
                 "full_name": row.full_name,
                 "department": row.department,
                 "home_site": row.home_site,
-                "work_date": pd.Timestamp(row.work_date).date(),
+                "work_date": w_date,
                 "year_month": row.year_month,
                 "anomaly_type": "missing_punch",
                 "risk_score": score,

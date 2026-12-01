@@ -13,6 +13,7 @@ data/bronze/*.parquet
 data/bronze/*.csv
 data/silver/*.parquet
 data/gold/*.parquet
+data/tenants/
 data/*.duckdb
 data/*.duckdb.wal
 
