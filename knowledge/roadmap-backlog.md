@@ -10,15 +10,16 @@
 - [x] **`v0.2.5` — Startup Operating System:** 10 specialist sub-agents, 8 skills, `/knowledge` continuous memory, `/business` GTM & pricing docs.
 - [x] **`v0.3` — Real Vietnamese Payroll Compliance Engine:** Overnight shift pairing (`22:00–06:00`), `150%/200%/300%` OT, `+30%` night shift, `+20%` night-OT stacking, *công chuẩn* (`22/26`), 3 new VN payroll anomaly scenarios (8 total), ZKTeco/Paradise HR Schema Drift presets (`dd/MM/yyyy`), and exact Labor Code boundary tests.
 - [x] **`v1.0` — 3-Level Client Ingestion & Multi-Tenant Foundation:** L1 Self-Service Excel/CSV Onboarding + Decree 13 PII Masking + Isolated Tenant Workspaces; L2 VN HRIS Connectors (ZKTeco/Paradise/MISA) + Approved OT/Leave false-positive suppression; L3 Multi-Tenant FastAPI + Webhook Auto-Sync Agent + SQL Guardrail v2.
+- [x] **`v1.1` — Commercial Billing Phase 1 & 2 (`chodev.pro` Launch Ready Backend):** Supabase Auth + Postgres schema (`confirm_sepay_payment` atomic RPC), Quota/Paywall Engine (`Free 0đ` / `Pro 299k` / `Business 1.99M`), SePay VietQR Checkout + always-on Supabase Edge Function webhook + backup API reconciliation.
 
 ---
 
-## Active Milestone: `v1.1` — Vietnamese SME Pilot Polish (3–5 Real Pilot Companies)
-*Goal: Run live "Free 1-Month Payroll Health Check" audits on 3–5 Vietnamese SMEs.*
+## Active Milestone: `v1.2` — `chodev.pro` Public Launch (Phase 3 & 4)
+*Goal: Ship Vietnamese-first UX, fast static Landing Page, and launch on `chodev.pro`.*
 
-- [ ] **P1-4: Vietnamese / English UI Toggle** (`06`) — One-click language switcher for Vietnamese HR Managers (*Trưởng phòng Nhân sự*) who prefer Vietnamese UI labels and Excel audit sheets.
-- [ ] **P1-5: Docker Compose Bundle (FastAPI + Streamlit)** (`09`, `05`) — One-command on-prem factory deployment for SMEs requiring strict local hosting.
-- [ ] **P1-6: Pilot Onboarding Runbook & Calibration** (`01`, `03`, `04`) — Run 3 real anonymized SME pilots and calibrate false-positive thresholds from `audit_decisions`.
+- [ ] **P1-4: Bilingual UI (`src/i18n.py` — VI default + EN toggle)** (`06`) — Translate tabs, KPIs, onboarding steps, paywall prompts, and Excel headers cleanly.
+- [ ] **P1-5: Static Landing Page (`landing/index.html` on Vercel/Cloudflare Pages)** (`06`, `01`) — Zero-cold-start launch URL for `chodev.pro` with 60s demo, pricing, Decree 13 trust badges & CTA.
+- [ ] **P1-6: Live Supabase + SePay 2,000 VND End-to-End Smoke Test & `chodev.pro` Launch** (`09`, `01`) — Run real bank transfer test, publish on `chodev.pro` at 09:00 ICT.
 
 ---
 

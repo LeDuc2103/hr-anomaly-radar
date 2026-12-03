@@ -4,6 +4,56 @@
 
 ---
 
+## 2026-12-03 — `v1.1` Review Fixes + Payment RPC Security Fix
+- **Focus / Roles:** `09-devops-security-engineer`, `05-backend-api-engineer`, `08-qa-test-engineer`
+- **What Was Done:**
+  - Revoked `EXECUTE` on `confirm_sepay_payment()` from `public`/`anon`/`authenticated` — *Why:* `security definer` + default grants let anyone with the anon key self-activate a paid plan.
+  - Case-insensitive `Apikey` webhook header; Supabase `sign_up()` without `access_token` now asks for email confirmation; AI quota logic merged into `_try_consume_ai_quota()`; `.streamlit/secrets.toml` gitignored.
+- **Verification:** `pytest -v` 8/8; Streamlit `AppTest` confirms the 4th guest AI use is blocked. The SQL grants are **not yet verified** on a real Supabase project.
+- **Open Risks:** Without Supabase secrets the app runs Local Sandbox billing (anyone can simulate a payment); without `SUPABASE_SERVICE_ROLE_KEY` usage writes can fail silently.
+- **Next Recommended Step:** Founder confirms push of `v1.1`, then live Supabase/SePay setup and Phase 3 (bilingual UI + landing page).
+
+---
+
+## 2026-12-03 — Created `TodoAndPlan/` Central Progress & Plan Tracker
+- **Focus / Roles:** `10-technical-writer`, `01-product-strategist`
+- **What Was Done:**
+  - Created `TodoAndPlan/` with 3 concise tracker documents:
+    - `TodoAndPlan/01_DONE_MD_INVENTORY.md` — full catalog of all 40 completed `.md` files with exact git status (`Committed` vs `Uncommitted v1.1`).
+    - `TodoAndPlan/02_IN_PROGRESS_AND_TODO.md` — exact unfinished checklist (3 `/ponytail-review` fixes, uncommitted `v1.1` push, live Supabase/SePay setup, Phase 3 Bilingual UI + Landing Page, Phase 4 `chodev.pro` launch).
+    - `TodoAndPlan/03_MASTER_PLAN_SUMMARY.md` — end-to-end roadmap (`v0.1` → `v2.0`) and locked `chodev.pro` commercial plan.
+  - Linked `TodoAndPlan/` from `knowledge/INDEX.md`.
+- **Next Recommended Step:** Fix the 3 `/ponytail-review` findings in `src/api/main.py`, `src/billing/store.py`, and `src/dashboard/app.py`, re-run `pytest -v`, and push `v1.1` to GitHub.
+
+---
+
+## 2026-12-01 — `v1.1` Commercial Billing Phase 1 & Phase 2 (Supabase Auth, Paywall & SePay VietQR)
+- **Focus / Roles:** `05-backend-api-engineer`, `06-frontend-dashboard-engineer`, `08-qa-test-engineer`, `09-devops-security-engineer`
+- **What Was Done:**
+  - Authored `supabase/schema.sql` (4 tables + RLS + `handle_new_user()` trigger + atomic transactional `confirm_sepay_payment()` RPC with `FOR UPDATE` locking and `sepay_tx_id UNIQUE` idempotency).
+  - Authored always-on Deno Edge Function `supabase/functions/sepay-webhook/index.ts` and FastAPI mirror `POST /api/v1/webhooks/sepay` with constant-time `SEPAY_WEBHOOK_TOKEN` verification.
+  - Built `src/billing/plans.py`, `src/billing/store.py` (Supabase REST via existing `httpx` + Local DuckDB Sandbox fallback, Vietnam `UTC+7` monthly quota periods), and `src/billing/sepay.py` (dynamic VietQR generator + SePay API backup reconciliation).
+  - Wired Account panel, Paywall gates (30 NV cap, 1 real audit/mo, Top 5 alerts, locked Excel export, 3 AI queries/mo across all AI buttons), and **Tab 6 (`💎 Pricing & VietQR`)** into `src/dashboard/app.py`.
+  - Ran `/ponytail-review` self-review: caught and fixed an un-gated AI quota bypass on Tab 2 Executive Brief and Tab 3 Quick Questions before finalizing; added `tests/test_billing.py` and `knowledge/adrs/ADR-004-supabase-sepay-billing.md`.
+- **Decisions & Rationale:**
+  - Used `httpx` directly against Supabase REST instead of `supabase-py` — *Why:* Zero extra transitive dependencies, zero Python 3.15 wheel risk, and simpler mocking.
+  - Used PostgreSQL `FOR UPDATE` + `sepay_tx_id UNIQUE` inside a single RPC — *Why:* Eliminates concurrent webhook + "Check Payment Now" double-credit race conditions.
+- **Verification:** `pytest -v` (7/7 tests passed: 5 pipeline/API/VN-payroll tests + 2 billing/idempotency/webhook security tests).
+- **Next Recommended Step:** Execute **Phase 3 of `business/chodev-launch-plan.md`** — build `src/i18n.py` (Vietnamese default + EN toggle) and the fast static Landing Page (`landing/index.html`) for Vercel/Cloudflare Pages before launching on `chodev.pro`.
+
+---
+
+## 2026-12-01 — Commercial Launch Master Plan for `chodev.pro` (`/grill-me`)
+- **Focus / Roles:** `01-product-strategist`, `05-backend-api-engineer`, `09-devops-security-engineer`
+- **What Was Done:**
+  - Researched `chodev.pro` (Vietnam indie maker / Product Hunt + Co-Builder platform) and ran a 6-branch `/grill-me` design interview to lock the full monetization & zero-cost cloud launch plan in `business/chodev-launch-plan.md`.
+- **Decisions & Rationale:**
+  - **Model:** Freemium SaaS Web App with **Quota + Value-Export Paywall** (Free: `<=30 NV`, 1 real audit/mo, Top 5 alerts, 3 AI queries; Pro Early-Bird `299k/mo`: `<=150 NV`, full queue, XAI, Excel Audit Pack, Approved OT/Leave; Business `1.99M/mo`: `<=500 NV` + Webhook API).
+  - **0đ/mo Commercial Architecture:** Static Landing Page (Vercel/Cloudflare Pages) + Streamlit Cloud (Bilingual VI default / EN toggle) + **Supabase** (Auth + Postgres + **Edge Function** for always-on SePay VietQR webhook with idempotent `sepay_tx_id`) + instant "Check Payment Now" self-reconciliation button. — *Why:* Eliminates Render cold-start webhook drops without paying monthly VPS rent at MVP stage.
+- **Next Recommended Step:** Start **Phase 1 of `chodev-launch-plan.md`** — integrate Supabase Auth + Entitlements + Paywall Gate (`src/billing/supabase_client.py`) and SePay VietQR checkout (`src/billing/sepay.py`).
+
+---
+
 ## 2026-11-27 — `v1.0` All 3 Levels of Real Client Ingestion (L1 Onboarding, L2 VN Connectors, L3 Multi-Tenant FastAPI)
 - **Focus / Roles:** `02-data-engineer`, `03-ml-xai-engineer`, `05-backend-api-engineer`, `06-frontend-dashboard-engineer`, `09-devops-security-engineer`, `08-qa-test-engineer`
 - **What Was Done:**

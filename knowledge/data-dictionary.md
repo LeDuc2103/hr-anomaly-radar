@@ -50,7 +50,18 @@
 
 ---
 
-## 5. Canonical Join Keys (Critical for SQL & Text-to-SQL)
+## 5. Commercial Billing Tables (Supabase Postgres — `supabase/schema.sql`)
+
+| Table | Primary Key | Key Columns | Purpose |
+|---|---|---|---|
+| `public.user_profiles` | `user_id` (`auth.users`) | `email`, `plan` (`free`/`pro`/`business`), `plan_expires_at` | Active subscription tier & expiry (auto-downgrades past `plan_expires_at`) |
+| `public.payment_orders` | `order_code` (`HRR...`) | `user_id`, `target_plan`, `amount_vnd`, `status`, `sepay_tx_id` (`UNIQUE`), `paid_at` | VietQR checkout orders with strict idempotency key `sepay_tx_id` |
+| `public.usage_events` | `id` | `user_id`, `event_type` (`real_audit`/`ai_query`), `year_month` (`UTC+7`), `created_at` | Monthly Vietnam-timezone quota ledger |
+| `public.webhook_logs` | `id` | `provider`, `provider_tx_id` (`UNIQUE`), `payload`, `processed`, `note` | Raw SePay webhook audit trail |
+
+---
+
+## 6. Canonical Join Keys (Critical for SQL & Text-to-SQL)
 - **Current employee attributes:** `INNER JOIN dim_employee_scd2 s ON f.employee_id = s.employee_id AND s.is_current = TRUE`
 - **Attendance ↔ Payroll:** `(employee_id, year_month)`
 - **Anomalies ↔ Daily KPI:** `(employee_id, work_date)`

@@ -2,6 +2,21 @@
 
 All notable changes to **HR Attendance & Payroll Anomaly Radar** are documented in this file (Keep a Changelog format).
 
+## [1.1.0] - 2026-12-01
+### Security (fixed before release, 2026-12-03)
+- `confirm_sepay_payment()` is executable by `service_role` only; Supabase sign-up respects email confirmation; webhook `Apikey` scheme is case-insensitive.
+
+### Added
+- **Phase 1 — Commercial Auth, Quota & Paywall Engine (`src/billing/plans.py`, `src/billing/store.py`, `supabase/schema.sql`):**
+  - 3-tier Vietnamese SaaS ladder: `Free` (`<=30 NV`, 1 real audit/mo, Top 5 alerts, 3 AI queries/mo), `Pro Early-Bird` (`299,000 VND/mo`, `<=150 NV`, full alerts, XAI, Excel export, Approved OT/Leave, 100 AI queries/mo), `Business` (`1,990,000 VND/mo`, `<=500 NV`, Webhook API).
+  - Lightweight `httpx`-based Supabase Auth + PostgREST client with automatic Local DuckDB Sandbox fallback for zero-config dev testing.
+  - Vietnam timezone (`Asia/Ho_Chi_Minh`, `UTC+7`) monthly quota counters enforced across Real Audits, Text-to-SQL (including Quick Questions), and GenAI Executive Brief.
+- **Phase 2 — SePay VietQR & Always-On Idempotent Webhook (`src/billing/sepay.py`, `supabase/functions/sepay-webhook/index.ts`, `src/api/main.py`):**
+  - Transactional Postgres RPC `confirm_sepay_payment()` (`SELECT ... FOR UPDATE` + `sepay_tx_id UNIQUE`) preventing double-credit race conditions and rejecting underpaid transfers.
+  - Always-on Deno Supabase Edge Function (`sepay-webhook`) + FastAPI mirror (`POST /api/v1/webhooks/sepay`) with constant-time API key verification.
+  - Interactive **Tab 6 (`💎 Pricing & VietQR`)** with dynamic SePay QR image (`https://qr.sepay.vn/img?...`) and instant backup reconciliation button (*"Tôi đã chuyển khoản — Kiểm tra ngay"*).
+- **Automated Billing & Security Tests (`tests/test_billing.py`):** Verifies Auth, Free/Pro quotas, underpaid rejection, atomic activation, idempotent replay, expiry auto-downgrade, and webhook `401` enforcement.
+
 ## [1.0.0] - 2026-11-27
 ### Added
 - **Level 1 — Self-Service Client Onboarding & Decree 13 PII Masking (`src/etl/client_onboarding.py`):** Per-tenant isolated workspaces (`data/tenants/<tenant_id>/`), 1-file 4-sheet Excel upload OR 3–4 separate CSV/XLSX uploads, downloadable Vietnamese SME Excel template, irreversible SHA-256 PII pseudonymization (*ẩn danh tên nhân viên theo Nghị định 13/2023/NĐ-CP*), and 1-click Right-to-Erasure tenant purge.

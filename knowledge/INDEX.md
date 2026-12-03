@@ -14,5 +14,6 @@
 | [adrs/](adrs/) | Architecture Decision Records (`ADR-000` template, `ADR-001`..`ADR-003`) | `05-backend-api-engineer` & leads |
 
 ## Related Folders
+- **Quick Todo & Master Plan Tracker:** [../TodoAndPlan/02_IN_PROGRESS_AND_TODO.md](../TodoAndPlan/02_IN_PROGRESS_AND_TODO.md) | [01_DONE_MD_INVENTORY.md](../TodoAndPlan/01_DONE_MD_INVENTORY.md) | [03_MASTER_PLAN_SUMMARY.md](../TodoAndPlan/03_MASTER_PLAN_SUMMARY.md)
 - **Agent Operating System:** [../AGENTS.md](../AGENTS.md) | `.agents/agents/` | `.agents/skills/`
 - **Startup Strategy:** [../business/icp-and-value-prop.md](../business/icp-and-value-prop.md)

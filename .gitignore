@@ -7,6 +7,7 @@ venv/
 
 # Environment
 .env
+.streamlit/secrets.toml
 
 # Generated data artifacts (keep folder structure)
 data/bronze/*.parquet

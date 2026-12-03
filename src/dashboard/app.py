@@ -16,6 +16,9 @@ if str(ROOT) not in sys.path:
 from src.ai.explainer import _get_secret, generate_executive_brief, list_available_gemini_models
 from src.ai.text_to_sql import SAMPLE_QUESTIONS, generate_sql_from_question, run_safe_sql
 from src.api.sync_connector import PARADISE_HR_READONLY_QUERY
+from src.billing.plans import PLANS, PlanSpec, get_plan_spec
+from src.billing.sepay import build_vietqr_url, reconcile_order_via_sepay_api
+from src.billing.store import BillingStore
 from src.config import BRONZE_DIR, DB_PATH, GOLD_DIR, SILVER_DIR
 from src.etl.client_onboarding import (
     build_client_excel_template_bytes,
@@ -95,6 +98,23 @@ def load_marts(workspace_key: str) -> dict[str, pd.DataFrame]:
     }
 
 
+def _try_consume_ai_quota(billing: BillingStore, auth_user: dict | None) -> bool:
+    """Count one AI use for the account (or guest session); show the paywall and return False if exhausted."""
+    if auth_user:
+        ok, msg = billing.check_ai_query_allowed(auth_user["user_id"])
+    else:
+        ok = st.session_state.get("guest_ai_used", 0) < PLANS["free"].max_ai_queries_per_month
+        msg = "Chế độ khách miễn phí tối đa **3 lượt AI** — Đăng nhập hoặc nâng cấp Pro (299k/tháng) để tiếp tục!"
+    if not ok:
+        st.error(f"🔒 {msg}")
+        return False
+    if auth_user:
+        billing.record_usage(auth_user["user_id"], "ai_query")
+    else:
+        st.session_state["guest_ai_used"] = st.session_state.get("guest_ai_used", 0) + 1
+    return True
+
+
 def main() -> None:
     st.title("🛡️ HR Attendance & Payroll Anomaly Radar")
     st.caption(
@@ -103,8 +123,50 @@ def main() -> None:
     )
 
     # ------------------------------------------------------------------
-    # Sidebar: Active Workspace Switcher (Demo vs Real Client Tenant)
+    # Sidebar: Account, Plan Entitlements & Active Workspace Switcher
     # ------------------------------------------------------------------
+    billing = BillingStore()
+    auth_user = st.session_state.get("auth_user")
+
+    st.sidebar.header("👤 Account & Plan")
+    if auth_user:
+        ent = billing.get_entitlement(auth_user["user_id"])
+        plan_spec: PlanSpec = ent["spec"]
+        st.sidebar.success(f"**{auth_user['email']}**\n\nGói: **{plan_spec.display_name}**")
+        audit_cap = "∞" if plan_spec.max_real_audits_per_month < 0 else str(plan_spec.max_real_audits_per_month)
+        ai_cap = "∞" if plan_spec.max_ai_queries_per_month < 0 else str(plan_spec.max_ai_queries_per_month)
+        st.sidebar.caption(
+            f"Tháng `{ent['year_month']}` (ICT) • Audit thật: **{ent['real_audits_used']}/{audit_cap}** • "
+            f"AI: **{ent['ai_queries_used']}/{ai_cap}**"
+        )
+        if st.sidebar.button("Đăng xuất", use_container_width=True):
+            st.session_state.pop("auth_user", None)
+            st.session_state.pop("active_order", None)
+            st.rerun()
+    else:
+        ent = {
+            "user_id": None,
+            "plan": "free",
+            "spec": get_plan_spec("free"),
+            "year_month": "",
+            "real_audits_used": 0,
+            "ai_queries_used": 0,
+        }
+        plan_spec = ent["spec"]
+        st.sidebar.caption(f"Chế độ khách (**Free**) • Backend: `{billing.backend_label}`")
+        with st.sidebar.expander("🔐 Đăng nhập / Đăng ký (Dùng thử Free & Nâng cấp Pro)", expanded=False):
+            auth_mode = st.radio("Mode", ["Đăng nhập", "Đăng ký mới"], horizontal=True, label_visibility="collapsed")
+            email_in = st.text_input("Email", key="auth_email", placeholder="hr@company.vn")
+            pw_in = st.text_input("Mật khẩu (>=6 ký tự)", type="password", key="auth_pw")
+            if st.button("Tiếp tục", type="primary", use_container_width=True, key="auth_submit"):
+                try:
+                    user = billing.sign_in(email_in, pw_in) if auth_mode == "Đăng nhập" else billing.sign_up(email_in, pw_in)
+                    st.session_state["auth_user"] = user
+                    st.rerun()
+                except ValueError as auth_err:
+                    st.error(str(auth_err))
+
+    st.sidebar.divider()
     st.sidebar.header("🏢 Active Workspace")
     tenants = list_tenants()
     ws_options = ["demo"] + tenants
@@ -175,14 +237,17 @@ def main() -> None:
 
     st.sidebar.divider()
     st.sidebar.subheader("Export & Actions")
-    excel_bytes = build_audit_excel_bytes(f_daily, f_payroll, f_anom, dq_df, metrics)
-    st.sidebar.download_button(
-        label="📥 Download Excel Audit Pack (.xlsx)",
-        data=excel_bytes,
-        file_name=f"{active_ws}_HR_Anomaly_Audit_Pack.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True,
-    )
+    if active_ws == "demo" or plan_spec.can_export_excel:
+        excel_bytes = build_audit_excel_bytes(f_daily, f_payroll, f_anom, dq_df, metrics)
+        st.sidebar.download_button(
+            label="📥 Download Excel Audit Pack (.xlsx)",
+            data=excel_bytes,
+            file_name=f"{active_ws}_HR_Anomaly_Audit_Pack.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+    else:
+        st.sidebar.warning("🔒 Xuất **Excel Audit Pack (.xlsx)** chỉ mở từ gói **Pro (299k/tháng)**. Mở tab **💎 Pricing & VietQR** để nâng cấp!")
 
     if active_ws == "demo":
         if st.sidebar.button("🔄 Reset Synthetic Demo", use_container_width=True):
@@ -206,7 +271,7 @@ def main() -> None:
     exp_m = (f_anom["impact_vnd"].sum() / 1e6) if not f_anom.empty else 0.0
     c4.metric("Payroll Variance Exposure", f"{exp_m:,.2f}M VND")
 
-    tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    tab0, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
         [
             "🏢 Client Onboarding (L1–L3)",
             "📊 Overview & What-If",
@@ -214,6 +279,7 @@ def main() -> None:
             "💬 AI Text-to-SQL",
             "⚙️ DE Lab (Incremental & SCD2)",
             "🧪 Pipeline Observability",
+            "💎 Pricing & VietQR",
         ]
     )
 
@@ -274,25 +340,33 @@ def main() -> None:
                         + (f", **{len(sheets['approved'])}** approved OT/leave forms." if sheets["approved"] is not None else ".")
                     )
                     if st.button("🚀 Run Real Company Audit (Isolated Tenant)", type="primary", key="run_wb_audit"):
-                        with st.spinner(f"Running {CONNECTOR_PRESETS[preset_key]} -> DuckDB -> ML Audit..."):
-                            summary = onboard_and_audit_client(
-                                tenant_id=tenant_input,
-                                raw_employees=sheets["employees"],
-                                raw_attendance=sheets["attendance"],
-                                raw_payroll=sheets["payroll"],
-                                raw_approved=sheets.get("approved"),
-                                pseudonymize=mask_pii,
-                                default_std_days=int(std_days_opt),
-                                default_shift=default_shift_opt,
-                            )
-                        st.session_state["active_workspace"] = summary["tenant_id"]
-                        st.cache_data.clear()
-                        st.success(
-                            f"Audit complete for **`{summary['tenant_id']}`**! Flagged **{summary['flagged_anomalies']}** anomalies "
-                            f"(**{summary['critical_anomalies']} Critical**, exposure **{summary['payroll_exposure_vnd']:,.0f} VND**). "
-                            "Switching entire dashboard to this tenant now..."
-                        )
-                        st.rerun()
+                        if not auth_user:
+                            st.warning("🔐 Vui lòng **Đăng nhập / Đăng ký** ở Sidebar trái để lưu hạn mức dùng thử miễn phí (1 lượt/tháng, tối đa 30 NV).")
+                        else:
+                            n_emps = len(sheets["employees"])
+                            allowed, reason = billing.check_real_audit_allowed(auth_user["user_id"], n_emps)
+                            if not allowed:
+                                st.error(f"🔒 {reason}")
+                                st.info("Mở tab **💎 Pricing & VietQR** để nâng cấp Pro Early-Bird `299,000đ/tháng` và mở khóa tức thì!")
+                            else:
+                                approved_sheet = sheets.get("approved") if plan_spec.can_use_approved_ot else None
+                                if sheets.get("approved") is not None and not plan_spec.can_use_approved_ot:
+                                    st.info("ℹ️ Gói Free tạm bỏ qua sheet `Approved_OT_Leave` (mở khóa ở gói Pro 299k/tháng).")
+                                with st.spinner(f"Running {CONNECTOR_PRESETS[preset_key]} -> DuckDB -> ML Audit..."):
+                                    summary = onboard_and_audit_client(
+                                        tenant_id=tenant_input,
+                                        raw_employees=sheets["employees"],
+                                        raw_attendance=sheets["attendance"],
+                                        raw_payroll=sheets["payroll"],
+                                        raw_approved=approved_sheet,
+                                        pseudonymize=mask_pii,
+                                        default_std_days=int(std_days_opt),
+                                        default_shift=default_shift_opt,
+                                    )
+                                    billing.record_usage(auth_user["user_id"], "real_audit")
+                                st.session_state["active_workspace"] = summary["tenant_id"]
+                                st.cache_data.clear()
+                                st.rerun()
                 except Exception as err:
                     st.error(f"Could not parse Excel workbook: {err}")
         else:
@@ -305,27 +379,35 @@ def main() -> None:
 
             if emp_up and att_up and pay_up:
                 if st.button("🚀 Run Real Company Audit (3-4 Files)", type="primary", key="run_sep_audit"):
-                    try:
-                        emp_df = read_tabular_bytes(emp_up.getvalue(), emp_up.name)
-                        att_df = read_tabular_bytes(att_up.getvalue(), att_up.name)
-                        pay_df = read_tabular_bytes(pay_up.getvalue(), pay_up.name)
-                        app_df = read_tabular_bytes(app_up.getvalue(), app_up.name) if app_up else None
-                        with st.spinner("Normalizing columns, applying PII gate & running DuckDB + ML audit..."):
-                            summary = onboard_and_audit_client(
-                                tenant_id=tenant_input,
-                                raw_employees=emp_df,
-                                raw_attendance=att_df,
-                                raw_payroll=pay_df,
-                                raw_approved=app_df,
-                                pseudonymize=mask_pii,
-                                default_std_days=int(std_days_opt),
-                                default_shift=default_shift_opt,
-                            )
-                        st.session_state["active_workspace"] = summary["tenant_id"]
-                        st.cache_data.clear()
-                        st.rerun()
-                    except Exception as err:
-                        st.error(f"Onboarding failed: {err}")
+                    if not auth_user:
+                        st.warning("🔐 Vui lòng **Đăng nhập / Đăng ký** ở Sidebar trái trước khi chạy kiểm toán dữ liệu thật.")
+                    else:
+                        try:
+                            emp_df = read_tabular_bytes(emp_up.getvalue(), emp_up.name)
+                            allowed, reason = billing.check_real_audit_allowed(auth_user["user_id"], len(emp_df))
+                            if not allowed:
+                                st.error(f"🔒 {reason}")
+                            else:
+                                att_df = read_tabular_bytes(att_up.getvalue(), att_up.name)
+                                pay_df = read_tabular_bytes(pay_up.getvalue(), pay_up.name)
+                                app_df = read_tabular_bytes(app_up.getvalue(), app_up.name) if (app_up and plan_spec.can_use_approved_ot) else None
+                                with st.spinner("Normalizing columns, applying PII gate & running DuckDB + ML audit..."):
+                                    summary = onboard_and_audit_client(
+                                        tenant_id=tenant_input,
+                                        raw_employees=emp_df,
+                                        raw_attendance=att_df,
+                                        raw_payroll=pay_df,
+                                        raw_approved=app_df,
+                                        pseudonymize=mask_pii,
+                                        default_std_days=int(std_days_opt),
+                                        default_shift=default_shift_opt,
+                                    )
+                                    billing.record_usage(auth_user["user_id"], "real_audit")
+                                st.session_state["active_workspace"] = summary["tenant_id"]
+                                st.cache_data.clear()
+                                st.rerun()
+                        except Exception as err:
+                            st.error(f"Onboarding failed: {err}")
 
         st.divider()
         st.subheader("🔌 Level 3: Multi-Tenant REST API & Automated On-Premises HRIS Sync")
@@ -504,60 +586,68 @@ def main() -> None:
             st.subheader("🤖 GenAI Audit Copilot")
             scope = f"{active_ws} ({len(sel_depts)} Departments)"
             if st.button("Generate Executive Audit Brief", type="primary"):
-                with st.spinner(f"Analyzing anomalies with {selected_model}..."):
-                    brief, mode = generate_executive_brief(f_anom, scope_label=scope, model_override=selected_model)
-                st.caption(f"Engine: **{mode}**")
-                st.markdown(brief)
+                if _try_consume_ai_quota(billing, auth_user):
+                    with st.spinner(f"Analyzing anomalies with {selected_model}..."):
+                        brief, mode = generate_executive_brief(f_anom, scope_label=scope, model_override=selected_model)
+                    st.caption(f"Engine: **{mode}**")
+                    st.markdown(brief)
             else:
                 st.info("Click **Generate Executive Audit Brief** to summarize root causes and HR actions.")
 
         st.divider()
         st.subheader("🔍 Interactive Alert Drill-Down (Explainable Risk Attribution & Audit Decision)")
+        is_free_real = (active_ws != "demo") and (not plan_spec.can_use_xai_audit)
         if not f_anom.empty:
-            top_options = f_anom.head(100)
-            alert_labels = {
-                f"{r.alert_id} | {r.employee_id} ({r.department}) | {r.anomaly_type} | Risk {r.risk_score}": r.alert_id
-                for r in top_options.itertuples(index=False)
-            }
-            chosen_label = st.selectbox("Select an alert to inspect & audit:", list(alert_labels.keys()))
-            chosen_id = alert_labels[chosen_label]
-            chosen_row = top_options[top_options["alert_id"] == chosen_id].iloc[0]
-
-            xai_col, act_col = st.columns([1.2, 1])
-            with xai_col:
-                xai_df = explain_alert(chosen_row, daily, payroll)
-                fig_xai = px.bar(
-                    xai_df,
-                    x="contribution_pts",
-                    y="factor",
-                    orientation="h",
-                    text="share_pct",
-                    color="contribution_pts",
-                    color_continuous_scale="Teal",
-                    title=f"Risk Score Attribution ({chosen_row['risk_score']} pts) — {chosen_row['employee_id']}",
-                    labels={"contribution_pts": "Risk Points", "factor": "Signal"},
+            if is_free_real:
+                st.warning(
+                    "🔒 **XAI Risk Attribution & Lưu phán quyết Kiểm toán (Auditor Verdict)** là tính năng gói **Pro (299k/tháng)**. "
+                    "Mở tab **💎 Pricing & VietQR** để mở khóa toàn bộ!"
                 )
-                fig_xai.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
-                fig_xai.update_layout(coloraxis_showscale=False)
-                st.plotly_chart(fig_xai, use_container_width=True)
+            else:
+                top_options = f_anom.head(100)
+                alert_labels = {
+                    f"{r.alert_id} | {r.employee_id} ({r.department}) | {r.anomaly_type} | Risk {r.risk_score}": r.alert_id
+                    for r in top_options.itertuples(index=False)
+                }
+                chosen_label = st.selectbox("Select an alert to inspect & audit:", list(alert_labels.keys()))
+                chosen_id = alert_labels[chosen_label]
+                chosen_row = top_options[top_options["alert_id"] == chosen_id].iloc[0]
 
-            with act_col:
-                st.markdown(f"**Employee:** `{chosen_row['employee_id']}` — {chosen_row['full_name']}")
-                st.markdown(f"**Department / Site:** {chosen_row['department']} / `{chosen_row['home_site']}`")
-                st.markdown(f"**Date:** `{chosen_row['work_date']}` | **Severity:** `{chosen_row['severity']}`")
-                st.markdown(f"**Evidence:** {chosen_row['evidence']}")
-
-                with st.form("audit_decision_form"):
-                    verdict = st.radio(
-                        "HR Auditor Verdict",
-                        ["Confirmed Fraud", "False Positive", "Under Review"],
-                        horizontal=True,
+                xai_col, act_col = st.columns([1.2, 1])
+                with xai_col:
+                    xai_df = explain_alert(chosen_row, daily, payroll)
+                    fig_xai = px.bar(
+                        xai_df,
+                        x="contribution_pts",
+                        y="factor",
+                        orientation="h",
+                        text="share_pct",
+                        color="contribution_pts",
+                        color_continuous_scale="Teal",
+                        title=f"Risk Score Attribution ({chosen_row['risk_score']} pts) — {chosen_row['employee_id']}",
+                        labels={"contribution_pts": "Risk Points", "factor": "Signal"},
                     )
-                    note = st.text_input("Auditor Note", placeholder="e.g., Verified CCTV gate log, escalated to HRBP")
-                    submitted = st.form_submit_button("💾 Save Decision to DuckDB", type="primary")
-                    if submitted:
-                        save_audit_decision(chosen_id, verdict, note, db_path=ws_paths["db"])
-                        st.success(f"Saved verdict **{verdict}** for `{chosen_id}` in DuckDB.")
+                    fig_xai.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
+                    fig_xai.update_layout(coloraxis_showscale=False)
+                    st.plotly_chart(fig_xai, use_container_width=True)
+
+                with act_col:
+                    st.markdown(f"**Employee:** `{chosen_row['employee_id']}` — {chosen_row['full_name']}")
+                    st.markdown(f"**Department / Site:** {chosen_row['department']} / `{chosen_row['home_site']}`")
+                    st.markdown(f"**Date:** `{chosen_row['work_date']}` | **Severity:** `{chosen_row['severity']}`")
+                    st.markdown(f"**Evidence:** {chosen_row['evidence']}")
+
+                    with st.form("audit_decision_form"):
+                        verdict = st.radio(
+                            "HR Auditor Verdict",
+                            ["Confirmed Fraud", "False Positive", "Under Review"],
+                            horizontal=True,
+                        )
+                        note = st.text_input("Auditor Note", placeholder="e.g., Verified CCTV gate log, escalated to HRBP")
+                        submitted = st.form_submit_button("💾 Save Decision to DuckDB", type="primary")
+                        if submitted:
+                            save_audit_decision(chosen_id, verdict, note, db_path=ws_paths["db"])
+                            st.success(f"Saved verdict **{verdict}** for `{chosen_id}` in DuckDB.")
 
             decisions_df = load_audit_decisions(db_path=ws_paths["db"])
             display_anom = f_anom.merge(
@@ -566,6 +656,14 @@ def main() -> None:
             display_anom["decision"] = display_anom["decision"].fillna("Pending")
 
             st.subheader("Priority Anomaly Queue")
+            if active_ws != "demo" and plan_spec.max_visible_alerts > 0 and len(display_anom) > plan_spec.max_visible_alerts:
+                hidden_cnt = len(display_anom) - plan_spec.max_visible_alerts
+                st.warning(
+                    f"🔒 Gói **Free** hiển thị **Top {plan_spec.max_visible_alerts}** cảnh báo rủi ro cao nhất "
+                    f"(đang khóa **{hidden_cnt}** cảnh báo còn lại). Nâng cấp **Pro (299k/tháng)** để mở 100% danh sách & tải Excel!"
+                )
+                display_anom = display_anom.head(plan_spec.max_visible_alerts)
+
             st.dataframe(
                 display_anom[
                     [
@@ -600,15 +698,16 @@ def main() -> None:
         q_cols = st.columns(3)
         for idx, sample_q in enumerate(SAMPLE_QUESTIONS):
             if q_cols[idx % 3].button(sample_q, key=f"sample_q_{idx}", use_container_width=True):
-                st.session_state["nl_question"] = sample_q
-                sql_gen, engine_lbl = generate_sql_from_question(
-                    sample_q,
-                    model_override=selected_model,
-                    gold_dir=ws_paths["gold"],
-                    silver_dir=ws_paths["silver"],
-                )
-                st.session_state["sql_editor"] = sql_gen
-                st.session_state["sql_engine"] = engine_lbl
+                if _try_consume_ai_quota(billing, auth_user):
+                    st.session_state["nl_question"] = sample_q
+                    sql_gen, engine_lbl = generate_sql_from_question(
+                        sample_q,
+                        model_override=selected_model,
+                        gold_dir=ws_paths["gold"],
+                        silver_dir=ws_paths["silver"],
+                    )
+                    st.session_state["sql_editor"] = sql_gen
+                    st.session_state["sql_engine"] = engine_lbl
 
         question = st.text_input(
             "Ask a natural-language question:",
@@ -617,15 +716,16 @@ def main() -> None:
         )
 
         if st.button("✨ Generate SQL from Question", type="primary"):
-            sql_gen, engine_lbl = generate_sql_from_question(
-                question,
-                model_override=selected_model,
-                gold_dir=ws_paths["gold"],
-                silver_dir=ws_paths["silver"],
-            )
-            st.session_state["nl_question"] = question
-            st.session_state["sql_editor"] = sql_gen
-            st.session_state["sql_engine"] = engine_lbl
+            if _try_consume_ai_quota(billing, auth_user):
+                sql_gen, engine_lbl = generate_sql_from_question(
+                    question,
+                    model_override=selected_model,
+                    gold_dir=ws_paths["gold"],
+                    silver_dir=ws_paths["silver"],
+                )
+                st.session_state["nl_question"] = question
+                st.session_state["sql_editor"] = sql_gen
+                st.session_state["sql_engine"] = engine_lbl
 
         default_sql = st.session_state.get(
             "sql_editor",
@@ -845,6 +945,100 @@ def main() -> None:
                 st.dataframe(metrics, use_container_width=True, hide_index=True)
             else:
                 st.info("Real client workspace (no synthetic ground-truth labels).")
+
+    # ------------------------------------------------------------------
+    # TAB 6: Pricing & SePay VietQR Self-Serve Upgrade (Phase 2)
+    # ------------------------------------------------------------------
+    with tab6:
+        st.subheader("💎 Bảng Giá & Nâng Cấp Tự Động Qua VietQR (Ưu Đãi chodev.pro)")
+        st.caption(
+            "Chuyển khoản qua mã VietQR (SePay) — Hệ thống tự động mở khóa gói Pro/Business trong **5 giây** qua Supabase Edge Function (Idempotent)."
+        )
+
+        p1, p2, p3 = st.columns(3)
+        with p1:
+            st.markdown("### 🆓 Free")
+            st.markdown("## **0đ** `/ tháng`")
+            st.markdown(
+                "- Demo Sandbox 500 NV không giới hạn\n"
+                "- **1 lượt** Audit dữ liệu thật / tháng (`<= 30 NV`)\n"
+                "- Xem **Top 5** cảnh báo rủi ro cao nhất\n"
+                "- **3 lượt** AI Text-to-SQL / tháng\n"
+                "- Ẩn danh PII (Nghị định 13/2023)"
+            )
+        with p2:
+            st.markdown("### 🚀 Pro Early-Bird *(chodev.pro)*")
+            st.markdown("## **299,000đ** `/ tháng` ~~499,000đ~~")
+            st.markdown(
+                "- Audit dữ liệu thật **không giới hạn** (`<= 150 NV`)\n"
+                "- Mở **100%** danh sách cảnh báo + **XAI Drill-down**\n"
+                "- Xuất **Excel Audit Pack (.xlsx 5 sheets)**\n"
+                "- Đối soát **Đơn OT / Nghỉ phép đã duyệt**\n"
+                "- **100 lượt** AI Text-to-SQL & Executive Brief / tháng"
+            )
+        with p3:
+            st.markdown("### 🏭 Business / Factory")
+            st.markdown("## **1,990,000đ** `/ tháng` ~~2,900,000đ~~")
+            st.markdown(
+                "- Quy mô tới **500 nhân viên** (đa chi nhánh)\n"
+                "- Mở khóa toàn bộ **FastAPI Webhook Auto-Sync**\n"
+                "- **Không giới hạn** AI Text-to-SQL\n"
+                "- Hỗ trợ cài đặt 1:1 Connector ZKTeco / Paradise HR\n"
+                "- Tùy chọn chạy On-Premise Docker nội bộ"
+            )
+
+        st.divider()
+        if not auth_user:
+            st.info("🔐 Vui lòng **Đăng nhập hoặc Đăng ký tài khoản** ở Sidebar bên trái để tạo mã VietQR nâng cấp gói cho tài khoản của anh.")
+        else:
+            c_ord1, c_ord2 = st.columns([1, 1.3])
+            with c_ord1:
+                st.markdown("#### 1. Chọn gói cần nâng cấp")
+                chosen_plan = st.radio(
+                    "Gói nâng cấp",
+                    ["pro", "business"],
+                    format_func=lambda p: f"{PLANS[p].display_name} — {PLANS[p].monthly_price_vnd:,}đ / 30 ngày",
+                )
+                if st.button("⚡ Tạo mã VietQR thanh toán", type="primary", use_container_width=True):
+                    order = billing.create_order(auth_user["user_id"], chosen_plan)
+                    st.session_state["active_order"] = order
+
+            with c_ord2:
+                active_order = st.session_state.get("active_order")
+                if active_order:
+                    qr_info = build_vietqr_url(active_order["order_code"], active_order["amount_vnd"])
+                    st.markdown(f"#### 2. Quét mã VietQR — Đơn `{active_order['order_code']}`")
+                    q_img, q_txt = st.columns([1, 1.2])
+                    with q_img:
+                        st.image(qr_info["qr_url"], width=230, caption="Quét bằng App Ngân hàng bất kỳ")
+                    with q_txt:
+                        st.markdown(f"- **Ngân hàng:** `{qr_info['bank_code']}`")
+                        st.markdown(f"- **Số tài khoản:** `{qr_info['account_no']}`")
+                        st.markdown(f"- **Chủ TK:** `{qr_info['account_name']}`")
+                        st.markdown(f"- **Số tiền:** **`{int(active_order['amount_vnd']):,} VND`**")
+                        st.markdown("**Nội dung CK (giữ nguyên để tự kích hoạt):**")
+                        st.code(active_order["order_code"], language="text")
+
+                        if st.button("🔄 Tôi đã chuyển khoản — Kiểm tra ngay", use_container_width=True):
+                            rec = reconcile_order_via_sepay_api(active_order["order_code"], billing)
+                            if rec.get("ok"):
+                                st.success(f"🎉 Đã xác nhận thanh toán! Gói **{rec.get('plan', active_order['target_plan']).upper()}** đã kích hoạt!")
+                                st.session_state.pop("active_order", None)
+                                st.rerun()
+                            else:
+                                st.warning(rec.get("message") or f"Trạng thái: {rec.get('status')}")
+
+                        # Only exposed in Local Sandbox mode (never in live Supabase production!)
+                        if not billing.is_supabase_live:
+                            if st.button("🧪 [Dev Sandbox] Giả lập SePay Webhook thành công", use_container_width=True):
+                                sim_res = billing.confirm_payment_idempotent(
+                                    order_code=active_order["order_code"],
+                                    sepay_tx_id=f"SANDBOX_TX_{active_order['order_code']}",
+                                    transfer_amount=int(active_order["amount_vnd"]),
+                                )
+                                st.success(f"Sandbox activated: `{sim_res['status']}` → Plan **{active_order['target_plan'].upper()}**!")
+                                st.session_state.pop("active_order", None)
+                                st.rerun()
 
 
 if __name__ == "__main__":

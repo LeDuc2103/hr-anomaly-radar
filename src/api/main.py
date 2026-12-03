@@ -6,7 +6,9 @@ Run locally or in Docker:
 
 from __future__ import annotations
 
+import hmac
 import os
+import re
 from io import BytesIO
 from typing import Any
 
@@ -14,6 +16,10 @@ import pandas as pd
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from src.ai.explainer import _get_secret
+from src.billing.sepay import ORDER_CODE_RE
+from src.billing.store import BillingStore
 
 from src.etl.client_onboarding import (
     get_tenant_paths,
@@ -185,3 +191,34 @@ def delete_tenant(tenant_id: str) -> dict[str, Any]:
     tid = sanitize_tenant_id(tenant_id)
     deleted = purge_tenant_workspace(tid)
     return {"tenant_id": tid, "purged": deleted}
+
+
+@app.post("/api/v1/webhooks/sepay")
+def sepay_payment_webhook(
+    payload: dict[str, Any],
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Optional FastAPI mirror of Supabase Edge Function for SePay VietQR auto-unlock (idempotent)."""
+    expected = _get_secret("SEPAY_WEBHOOK_TOKEN")
+    provided = re.sub(r"^Apikey\s+", "", authorization or "", flags=re.IGNORECASE).strip()
+    if not expected or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized SePay webhook token.")
+
+    if str(payload.get("transferType", "in")).lower() != "in":
+        return {"success": True, "ignored": "outgoing_transfer"}
+
+    content = str(payload.get("content") or payload.get("description") or "")
+    match = ORDER_CODE_RE.search(content)
+    tx_id = str(payload.get("id") or payload.get("referenceCode") or "")
+    amount = int(float(payload.get("transferAmount") or 0))
+    if not match or not tx_id:
+        return {"success": True, "ignored": "no_matching_order_code"}
+
+    store = BillingStore()
+    result = store.confirm_payment_idempotent(
+        order_code=match.group(1).upper(),
+        sepay_tx_id=tx_id,
+        transfer_amount=amount,
+        raw_payload=payload,
+    )
+    return {"success": True, "result": result}
