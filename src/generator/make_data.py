@@ -385,8 +385,17 @@ def generate_dataset(
         )
     )
 
+    # Public holidays are paid days (Art. 112); same rule as sql/02_gold_mart.sql
+    def _paid_holidays(year_month: str, std_days: int) -> int:
+        rest_days = (5, 6) if std_days <= 22 else (6,)
+        return sum(
+            d.strftime("%Y-%m") == year_month and d.weekday() not in rest_days and start_dt.date() <= d <= end_dt.date()
+            for d in holiday_set
+        )
+
+    paid_off = [_paid_holidays(r.year_month, r.standard_work_days) for r in monthly.itertuples(index=False)]
     monthly["expected_base_pay_vnd"] = (
-        monthly["base_salary_vnd"] * (monthly["actual_work_days"] / monthly["standard_work_days"])
+        monthly["base_salary_vnd"] * ((monthly["actual_work_days"] + paid_off) / monthly["standard_work_days"])
     ).round(0)
     monthly["expected_ot_pay_vnd"] = monthly["expected_ot_pay_vnd"].round(0)
     monthly["expected_night_allow_vnd"] = monthly["expected_night_allow_vnd"].round(0)

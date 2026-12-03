@@ -4,7 +4,7 @@
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-const ORDER_REGEX = /\b(HRR[A-Z0-9]{8,14})\b/i;
+const ORDER_REGEX = /(HRR[0-9A-F]{10})/i;
 
 function timingSafeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -46,17 +46,25 @@ Deno.serve(async (req: Request) => {
   const txId = String(body.id ?? body.referenceCode ?? "");
   const amount = Math.floor(Number(body.transferAmount ?? 0));
 
+  const supabase = createClient(
+    Deno.env.get("SUPABASE_URL") ?? "",
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
+  );
+
   if (!match || !txId) {
+    // Money arrived that we cannot link to an order: keep it for manual refund/credit.
+    const { error: logError } = await supabase.from("webhook_logs").upsert(
+      { provider_tx_id: txId || null, payload: body, note: "no_matching_order_code" },
+      { onConflict: "provider_tx_id", ignoreDuplicates: true }
+    );
+    if (logError) {
+      return new Response(JSON.stringify({ success: false, error: logError.message }), { status: 500 });
+    }
     return new Response(
       JSON.stringify({ success: true, ignored: "no_matching_order_code", txId }),
       { status: 200 }
     );
   }
-
-  const supabase = createClient(
-    Deno.env.get("SUPABASE_URL") ?? "",
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
-  );
 
   const { data, error } = await supabase.rpc("confirm_sepay_payment", {
     p_order_code: match[1].toUpperCase(),

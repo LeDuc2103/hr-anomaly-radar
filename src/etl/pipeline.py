@@ -179,6 +179,13 @@ def run_etl(
             con.execute("CREATE OR REPLACE TABLE bronze_vn_holidays (holiday_date DATE, holiday_name VARCHAR)")
         con.execute(f"CREATE OR REPLACE TABLE bronze_attendance_logs AS SELECT * FROM read_parquet('{(b_dir / 'raw_attendance_logs.parquet').as_posix()}')")
         con.execute(f"CREATE OR REPLACE TABLE bronze_payroll AS SELECT * FROM read_parquet('{(b_dir / 'raw_payroll.parquet').as_posix()}')")
+        leave_path = b_dir / "approved_ot_leave.parquet"
+        con.execute("CREATE OR REPLACE TABLE bronze_approved_leave (employee_id VARCHAR, work_date DATE, leave_type VARCHAR)")
+        if leave_path.exists():
+            con.execute(
+                "INSERT INTO bronze_approved_leave SELECT CAST(employee_id AS VARCHAR), CAST(work_date AS DATE), "
+                f"CAST(leave_type AS VARCHAR) FROM read_parquet('{leave_path.as_posix()}')"
+            )
         if run_mode != "INCREMENTAL":
             _init_scd2_from_bronze(con)
         bronze_ms = round((time.perf_counter() - t_b) * 1000, 1)

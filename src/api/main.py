@@ -6,14 +6,16 @@ Run locally or in Docker:
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import logging
 import os
 import re
 from io import BytesIO
 from typing import Any
 
 import pandas as pd
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -44,10 +46,25 @@ app = FastAPI(
 )
 
 
-def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
-    """Optional API-key guard: enforced whenever RADAR_API_KEY environment variable is set."""
-    expected = os.getenv("RADAR_API_KEY", "").strip()
-    if expected and x_api_key != expected:
+def tenant_api_key(admin_key: str, tenant_id: str) -> str:
+    """Stateless per-tenant key: give a customer this, never RADAR_API_KEY itself."""
+    return hmac.new(admin_key.encode(), sanitize_tenant_id(tenant_id).encode(), hashlib.sha256).hexdigest()
+
+
+def verify_api_key(request: Request, x_api_key: str | None = Header(default=None)) -> None:
+    """Admin key opens everything; a tenant key opens only its own tenant. No RADAR_API_KEY = API closed."""
+    admin = os.getenv("RADAR_API_KEY", "").strip()
+    if not admin:
+        raise HTTPException(status_code=503, detail="API disabled: RADAR_API_KEY is not configured.")
+    allowed = [admin]
+    tenant_id = request.path_params.get("tenant_id")
+    if tenant_id is not None:
+        try:
+            allowed.append(tenant_api_key(admin, tenant_id))
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+    provided = (x_api_key or "").encode()
+    if not any(hmac.compare_digest(provided, key.encode()) for key in allowed):
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header.")
 
 
@@ -66,7 +83,7 @@ class WebhookSyncPayload(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "version": "1.0.0", "active_tenants": list_tenants()}
+    return {"status": "ok", "version": "1.0.0"}
 
 
 @app.get("/api/v1/tenants", dependencies=[Depends(verify_api_key)])
@@ -212,6 +229,7 @@ def sepay_payment_webhook(
     tx_id = str(payload.get("id") or payload.get("referenceCode") or "")
     amount = int(float(payload.get("transferAmount") or 0))
     if not match or not tx_id:
+        logging.warning("SePay transfer without matching order code: tx_id=%s amount=%s", tx_id, amount)
         return {"success": True, "ignored": "no_matching_order_code"}
 
     store = BillingStore()

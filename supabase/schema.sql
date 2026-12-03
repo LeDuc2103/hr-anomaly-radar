@@ -83,6 +83,7 @@ as $$
 declare
     v_order public.payment_orders%rowtype;
     v_new_expiry timestamptz;
+    v_profile public.user_profiles%rowtype;
 begin
     -- 1. Log webhook idempotently
     insert into public.webhook_logs (provider, provider_tx_id, payload, processed, note)
@@ -106,6 +107,13 @@ begin
     end if;
 
     if v_order.status = 'paid' then
+        -- same transaction delivered twice concurrently: not a second payment
+        if v_order.sepay_tx_id = p_sepay_tx_id then
+            return jsonb_build_object('ok', true, 'status', 'already_processed', 'order_code', v_order.order_code);
+        end if;
+        update public.webhook_logs
+        set note = format('repeat_payment_needs_review: %s', v_order.order_code)
+        where provider_tx_id = p_sepay_tx_id;
         return jsonb_build_object('ok', true, 'status', 'already_paid', 'order_code', v_order.order_code);
     end if;
 
@@ -114,6 +122,17 @@ begin
         set note = format('underpaid: got %s expected %s', p_transfer_amount, v_order.amount_vnd)
         where provider_tx_id = p_sepay_tx_id;
         return jsonb_build_object('ok', false, 'status', 'underpaid', 'expected', v_order.amount_vnd, 'received', p_transfer_amount);
+    end if;
+
+    -- A different plan is still active: never convert or discard paid days, handle manually
+    select * into v_profile from public.user_profiles where user_id = v_order.user_id for update;
+    if v_profile.plan not in ('free', v_order.target_plan)
+       and (v_profile.plan_expires_at is null or v_profile.plan_expires_at > now()) then
+        update public.webhook_logs
+        set note = format('plan_conflict_needs_review: %s', v_order.order_code)
+        where provider_tx_id = p_sepay_tx_id;
+        return jsonb_build_object('ok', false, 'status', 'plan_conflict', 'order_code', v_order.order_code,
+            'message', 'Đã nhận tiền nhưng bạn đang có gói khác còn hạn. Vui lòng liên hệ hỗ trợ.');
     end if;
 
     -- 4. Mark order paid & extend user subscription atomically (+30 days from max(now, current expiry))

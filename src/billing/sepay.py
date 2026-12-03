@@ -11,7 +11,7 @@ import httpx
 from src.ai.explainer import _get_secret
 from src.billing.store import BillingStore
 
-ORDER_CODE_RE = re.compile(r"\b(HRR[A-Z0-9]{8,14})\b", re.IGNORECASE)
+ORDER_CODE_RE = re.compile(r"(HRR[0-9A-F]{10})", re.IGNORECASE)
 
 
 def build_vietqr_url(order_code: str, amount_vnd: int) -> dict[str, str]:

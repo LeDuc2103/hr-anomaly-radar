@@ -14,6 +14,7 @@
 | **Timekeeper / Punch Log** | *Máy chấm công / Dữ liệu quẹt thẻ* | Raw biometric/RFID scan events (`IN`/`OUT`). Prone to accidental double-punches (*quẹt đúp*) within seconds and missing punches (*quên chấm công*). |
 | **Grace Period** | *Phút ân hạn đi trễ* | Policy tolerance (often 5–10 min) before late deduction (*trừ đi trễ*) applies. |
 | **Buddy Punching / Impossible Punch** | *Chấm công hộ / Quẹt thẻ hộ* | Fraud where a coworker scans another employee's badge. Detected when one `employee_id` punches at 2 distinct physical sites within `<= 15 minutes`. |
+| **Paid days without work** | *Ngày nghỉ hưởng nguyên lương* | Public holidays (Art. 112) and approved annual / paid leave (Art. 113, 115) count toward expected base pay (`paid_off_days`). Sick, maternity and unpaid leave do not. Half days and substitute days are not handled. *Pending HR/payroll expert confirmation.* |
 | **Approved OT / Leave Request** | *Đơn tăng ca / Đơn nghỉ phép đã duyệt* | Formal workflow approval required to separate legitimate OT/absence from `phantom_ot` or `missing_punch`. |
 
 ---

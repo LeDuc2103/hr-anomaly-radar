@@ -66,3 +66,9 @@
 - **Attendance ↔ Payroll:** `(employee_id, year_month)`
 - **Anomalies ↔ Daily KPI:** `(employee_id, work_date)`
 - **Anomalies ↔ Auditor Verdicts:** `alert_id`
+
+## Changes 2026-12-03
+- `bronze_approved_leave(employee_id, work_date, leave_type)`: loaded from `approved_ot_leave.parquet` (empty if absent).
+- `gold_monthly_payroll_audit.paid_off_days`: paid holidays + approved paid leave not already counted in `calc_work_days`; included in `calc_expected_gross_vnd`.
+- `alert_id`: `ALT-` + 12 hex chars of SHA-256(`employee_id|work_date|anomaly_type`), stable across re-runs.
+- Import rules: numeric punch state `0`=IN, `1`=OUT; dates ISO or day-first; payroll month `YYYY-MM` or `MM/YYYY`; base salary and gross pay are required.

@@ -37,6 +37,8 @@
   1. Register personal bank account at `https://my.sepay.vn`
   2. Configure Webhook URL → Supabase Edge Function URL with header `Authorization: Apikey <SEPAY_WEBHOOK_TOKEN>`
   3. Add secrets to Streamlit Cloud (`Manage app → Settings → Secrets`): `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SEPAY_BANK_CODE`, `SEPAY_ACCOUNT_NO`, `SEPAY_ACCOUNT_NAME`, `SEPAY_API_TOKEN`, `SEPAY_WEBHOOK_TOKEN`
+- [ ] Verify on real Supabase: glued/unmatched memo is logged, cross-plan payment returns `plan_conflict`.
+- Local testing of simulated payment needs `BILLING_SANDBOX=1` (never set it on a public deploy).
 - [ ] **Real-Money End-to-End Test:** Create a `2,000 VND` test order, transfer via banking app, verify `free → pro` unlocks in `< 5s` and replay does not double-extend expiry.
 
 ---

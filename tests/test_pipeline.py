@@ -105,6 +105,11 @@ def test_full_medallion_ml_ai_and_de_lab(tmp_path: Path) -> None:
         assert row["precision"] >= 0.90, f"Low precision on {scenario}: {row['precision']}"
         assert row["recall"] >= 0.90, f"Low recall on {scenario}: {row['recall']}"
 
+    # Same data re-processed must flag exactly the same alerts (verdicts depend on it)
+    run_etl(bronze_dir=bronze, silver_dir=silver, gold_dir=gold, db_path=db_path, run_mode="INCREMENTAL")
+    rerun, _ = detect_anomalies(gold_dir=gold, bronze_dir=bronze)
+    assert set(rerun["alert_id"]) == set(alerts["alert_id"])
+
     # 6. Test XAI Attribution, What-If Simulator, OT Forecast & Auditor Decisions
     daily = pd.read_parquet(gold / "gold_daily_kpi.parquet")
     payroll = pd.read_parquet(gold / "gold_monthly_payroll_audit.parquet")
@@ -198,8 +203,8 @@ def test_vn_labor_code_payroll_rules(tmp_path: Path) -> None:
 
     payroll = pd.DataFrame(
         [
-            {"employee_id": "VN01", "year_month": "2026-09", "reported_work_days": 1.0, "reported_ot_hours": 10.0, "paid_night_allowance_vnd": 0.0, "paid_ot_pay_vnd": 2_300_000.0, "paid_gross_vnd": 3_100_000.0},
-            {"employee_id": "VN02", "year_month": "2026-09", "reported_work_days": 1.0, "reported_ot_hours": 0.0, "paid_night_allowance_vnd": 240_000.0, "paid_ot_pay_vnd": 0.0, "paid_gross_vnd": 1_040_000.0},
+            {"employee_id": "VN01", "year_month": "2026-09", "reported_work_days": 1.0, "reported_ot_hours": 10.0, "paid_night_allowance_vnd": 0.0, "paid_ot_pay_vnd": 2_300_000.0, "paid_gross_vnd": 4_700_000.0},
+            {"employee_id": "VN02", "year_month": "2026-09", "reported_work_days": 1.0, "reported_ot_hours": 0.0, "paid_night_allowance_vnd": 240_000.0, "paid_ot_pay_vnd": 0.0, "paid_gross_vnd": 2_640_000.0},
         ]
     )
 
@@ -276,16 +281,17 @@ def test_client_onboarding_pii_and_approved_ot_suppression() -> None:
         assert purge_tenant_workspace(tid) is True
 
 
-def test_level3_fastapi_multitenant_lifecycle() -> None:
+def test_level3_fastapi_multitenant_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     """Level 3 test: FastAPI upload -> webhook incremental sync -> anomalies -> Excel export -> Decree 13 purge."""
     from fastapi.testclient import TestClient
 
-    from src.api.main import app
+    from src.api.main import app, tenant_api_key
     from src.etl.client_onboarding import build_client_excel_template_bytes, purge_tenant_workspace
 
     tid = "pytest_api_l3"
     purge_tenant_workspace(tid)
-    client = TestClient(app)
+    monkeypatch.setenv("RADAR_API_KEY", "admin-key")
+    client = TestClient(app, headers={"X-API-Key": tenant_api_key("admin-key", tid)})
     try:
         assert client.get("/health").status_code == 200
 

@@ -61,6 +61,21 @@ class BillingStore:
         return bool(self.supabase_url and self.anon_key)
 
     @property
+    def is_misconfigured(self) -> bool:
+        """Live Supabase without the service key: quotas and payments cannot be written."""
+        return self.is_supabase_live and not self.service_key
+
+    @property
+    def is_sandbox(self) -> bool:
+        """Simulated payments need an explicit opt-in, so a public deploy never gives away paid plans."""
+        return not self.is_supabase_live and _get_secret("BILLING_SANDBOX") == "1"
+
+    @property
+    def checkout_enabled(self) -> bool:
+        live = self.is_supabase_live and bool(self.service_key) and bool(_get_secret("SEPAY_ACCOUNT_NO"))
+        return live or self.is_sandbox
+
+    @property
     def backend_label(self) -> str:
         return "Supabase Cloud (Live)" if self.is_supabase_live else "Local Sandbox Billing (DuckDB)"
 
@@ -102,7 +117,9 @@ class BillingStore:
         return con
 
     def _sb_headers(self, service: bool = False) -> dict[str, str]:
-        key = self.service_key if (service and self.service_key) else self.anon_key
+        if service and not self.service_key:
+            raise RuntimeError("SUPABASE_SERVICE_ROLE_KEY is not configured.")
+        key = self.service_key if service else self.anon_key
         return {
             "apikey": key,
             "Authorization": f"Bearer {key}",
@@ -256,6 +273,7 @@ class BillingStore:
                         "limit": "1",
                     },
                 )
+            resp.raise_for_status()
             content_range = resp.headers.get("content-range", "0/0")
             total_str = content_range.split("/")[-1]
             return int(total_str) if total_str.isdigit() else 0
@@ -278,7 +296,7 @@ class BillingStore:
                     f"{self.supabase_url}/rest/v1/usage_events",
                     headers=self._sb_headers(service=True),
                     json={"user_id": user_id, "event_type": event_type, "year_month": ym},
-                )
+                ).raise_for_status()
             return
 
         con = self._local_con()
@@ -324,6 +342,11 @@ class BillingStore:
     def create_order(self, user_id: str, target_plan: str) -> dict[str, Any]:
         if target_plan not in ("pro", "business"):
             raise ValueError("target_plan must be 'pro' or 'business'.")
+        current = self.get_entitlement(user_id)["plan"]
+        if current not in ("free", target_plan):
+            raise ValueError(
+                f"Gói {get_plan_spec(current).display_name} còn hạn. Chỉ gia hạn cùng gói; đổi gói sau khi hết hạn."
+            )
         spec = get_plan_spec(target_plan)
         order_code = generate_order_code()
 
@@ -416,8 +439,17 @@ class BillingStore:
                 "UPDATE local_orders SET status = 'paid', sepay_tx_id = ?, paid_at = ? WHERE order_code = ?",
                 [str(sepay_tx_id), now_utc, o_code],
             )
-            cur_exp_row = con.execute("SELECT plan_expires_at FROM local_users WHERE user_id = ?", [uid]).fetchone()
-            base_dt = cur_exp_row[0] if (cur_exp_row and cur_exp_row[0] and cur_exp_row[0] > now_utc) else now_utc
+            cur = con.execute("SELECT plan, plan_expires_at FROM local_users WHERE user_id = ?", [uid]).fetchone()
+            cur_plan, cur_exp = cur if cur else ("free", None)
+            if cur_plan not in ("free", target_plan) and (cur_exp is None or cur_exp > now_utc):
+                con.execute("ROLLBACK")
+                return {
+                    "ok": False,
+                    "status": "plan_conflict",
+                    "order_code": o_code,
+                    "message": "Đã nhận tiền nhưng bạn đang có gói khác còn hạn. Vui lòng liên hệ hỗ trợ.",
+                }
+            base_dt = cur_exp if (cur_exp and cur_exp > now_utc) else now_utc
             new_exp = base_dt + timedelta(days=30)
             con.execute(
                 "UPDATE local_users SET plan = ?, plan_expires_at = ? WHERE user_id = ?",

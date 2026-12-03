@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,9 @@ def detect_anomalies(
 
     daily = pd.read_parquet(g_dir / "gold_daily_kpi.parquet")
     payroll = pd.read_parquet(g_dir / "gold_monthly_payroll_audit.parquet")
+    # DuckDB row order is not stable and IsolationForest depends on it: sort so re-runs flag the same cases.
+    daily = daily.sort_values(["employee_id", "work_date"], ignore_index=True)
+    payroll = payroll.sort_values(["employee_id", "year_month"], ignore_index=True)
 
     # Optional Level 2 Approved OT & Leave Requests (suppresses operational false positives!)
     approved_ot_map: dict[tuple[str, object], float] = {}
@@ -298,7 +302,12 @@ def detect_anomalies(
         anomalies_df = anomalies_df.sort_values(
             by=["risk_score", "work_date"], ascending=[False, False]
         ).reset_index(drop=True)
-        anomalies_df["alert_id"] = [f"ALT-{i + 1:05d}" for i in range(len(anomalies_df))]
+        # Stable across re-runs, so saved auditor verdicts stay on the same employee/date/type.
+        anomalies_df["alert_id"] = [
+            "ALT-" + hashlib.sha256(f"{r.employee_id}|{r.work_date}|{r.anomaly_type}".encode()).hexdigest()[:12].upper()
+            for r in anomalies_df.itertuples(index=False)
+        ]
+        anomalies_df = anomalies_df.drop_duplicates(subset="alert_id").reset_index(drop=True)
         cols = [
             "alert_id",
             "employee_id",

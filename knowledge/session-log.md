@@ -4,6 +4,35 @@
 
 ---
 
+## 2026-12-03 — Audit Fixes 3–8 (API Auth, Import Parsing, Paid Days Off, Stable Alerts)
+- **Focus / Roles:** `05-backend-api-engineer`, `02-data-engineer`, `04-vn-payroll-expert`, `03-ml-xai-engineer`
+- **What Was Done:**
+  - API closed (`503`) without `RADAR_API_KEY`; per-tenant keys = HMAC(admin key, tenant); `/health` no longer lists tenants.
+  - Shared parsers in `connectors.py` (also used by `schema_drift.py`): IDs, dates, months, money, punch codes (`0`=IN).
+  - Paid holidays + approved paid leave added to expected gross; demo generator, Excel template and tests updated.
+  - `alert_id` derived from employee/date/type; detector sorts rows before IsolationForest.
+- **Problems & Fixes:**
+  - *Problem:* fuzzy column matching ran before later exact names, silently stealing salary/gross columns → *Fix:* exact/alias pass first.
+  - *Problem:* unstable DuckDB row order made phantom-OT recall vary 0.87–0.99 on identical data → *Fix:* sort before fitting.
+- **Open Items:** Confirm with a real export that device state `0` means check-in, and with a payroll expert the paid-leave rules. Verdicts saved under old `ALT-00001` ids no longer match. Excel template still pays less OT than the engine expects for the 03/09 holiday.
+- **Next Recommended Step:** Audit items 9, 11, 13+.
+
+---
+
+## 2026-12-03 — Billing Safety, Tenant Ownership & SQL File Access (`/ponytail-review` items 1–4, 6)
+- **Focus / Roles:** `09-devops-security-engineer`, `05-backend-api-engineer`, `08-qa-test-engineer`
+- **What Was Done:**
+  - Checkout shows only when Supabase (incl. service key) + `SEPAY_ACCOUNT_NO` are set; simulated payment needs `BILLING_SANDBOX=1`.
+  - Paid days are never converted between plans: different active plan → `create_order` refuses, confirmation returns `plan_conflict` for manual handling.
+  - Order code matches `HRR` + 10 hex even when glued to other memo text; unmatched, repeat and conflicting payments are noted in `webhook_logs`.
+  - Missing service key disables accounts with a clear message; usage read/write errors now raise.
+  - Dashboard tenant folders are prefixed per account (`owner_prefix`); guests see Demo only. `run_safe_sql` loads tables then sets `enable_external_access=false`.
+- **Verification:** `pytest -q` 15/15; Streamlit `AppTest` for ownership, checkout visibility and missing key. SQL RPC and Edge Function **not run** (need a real Supabase project).
+- **Open Items:** Tenants created before this change (or via the API) are no longer listed in the dashboard. FastAPI still has no per-tenant auth.
+- **Next Recommended Step:** Remaining audit items (API auth, import parsing, payroll rules), then live Supabase test before pushing.
+
+---
+
 ## 2026-12-03 — `v1.1` Review Fixes + Payment RPC Security Fix
 - **Focus / Roles:** `09-devops-security-engineer`, `05-backend-api-engineer`, `08-qa-test-engineer`
 - **What Was Done:**

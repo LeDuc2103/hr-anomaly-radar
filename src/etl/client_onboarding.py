@@ -33,6 +33,11 @@ def sanitize_tenant_id(tenant_id: str) -> str:
     return clean[:48]
 
 
+def owner_prefix(user_id: str) -> str:
+    """Folder-name prefix that ties a dashboard workspace to one account (short: tenant ids cap at 48 chars)."""
+    return f"u{hashlib.sha256(user_id.encode('utf-8')).hexdigest()[:12]}__"
+
+
 def get_tenant_paths(tenant_id: str) -> dict[str, Path]:
     tid = sanitize_tenant_id(tenant_id)
     base = TENANTS_ROOT / tid
@@ -205,13 +210,13 @@ def build_client_excel_template_bytes() -> bytes:
     pay = pd.DataFrame(
         [
             # SME001: OT multiplier overpaid (paid 2.5M instead of ~1.26M) -> triggers ot_multiplier_error!
-            {"Ma_NV": "SME001", "Thang": "2026-09", "Cong_Thuc_Te": 2.0, "Gio_OT": 8.0, "Phu_Cap_Ca_Dem": 0, "Tien_OT": 2_500_000, "Luong_Gross": 3_620_000},
+            {"Ma_NV": "SME001", "Thang": "2026-09", "Cong_Thuc_Te": 2.0, "Gio_OT": 8.0, "Phu_Cap_Ca_Dem": 0, "Tien_OT": 2_500_000, "Luong_Gross": 4_740_000},
             # SME002: Exact valid night shift payout -> 0 variance!
-            {"Ma_NV": "SME002", "Thang": "2026-09", "Cong_Thuc_Te": 1.0, "Gio_OT": 0.0, "Phu_Cap_Ca_Dem": 192_000, "Tien_OT": 0, "Luong_Gross": 832_000},
+            {"Ma_NV": "SME002", "Thang": "2026-09", "Cong_Thuc_Te": 1.0, "Gio_OT": 0.0, "Phu_Cap_Ca_Dem": 192_000, "Tien_OT": 0, "Luong_Gross": 2_112_000},
             # SME003: Daytime worker wrongly paid 1,500,000 VND night allowance -> triggers night_shift_leakage!
-            {"Ma_NV": "SME003", "Thang": "2026-09", "Cong_Thuc_Te": 1.0, "Gio_OT": 0.0, "Phu_Cap_Ca_Dem": 1_500_000, "Tien_OT": 0, "Luong_Gross": 2_700_000},
+            {"Ma_NV": "SME003", "Thang": "2026-09", "Cong_Thuc_Te": 1.0, "Gio_OT": 0.0, "Phu_Cap_Ca_Dem": 1_500_000, "Tien_OT": 0, "Luong_Gross": 5_100_000},
             # SME004: Paid extra 2.2M unexplained lump sum -> triggers payroll_mismatch!
-            {"Ma_NV": "SME004", "Thang": "2026-09", "Cong_Thuc_Te": 0.5, "Gio_OT": 0.0, "Phu_Cap_Ca_Dem": 0, "Tien_OT": 0, "Luong_Gross": 2_500_000},
+            {"Ma_NV": "SME004", "Thang": "2026-09", "Cong_Thuc_Te": 0.5, "Gio_OT": 0.0, "Phu_Cap_Ca_Dem": 0, "Tien_OT": 0, "Luong_Gross": 3_700_000},
         ]
     )
 

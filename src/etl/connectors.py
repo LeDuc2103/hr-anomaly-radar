@@ -60,35 +60,94 @@ def _norm_ascii(col: str) -> str:
     return "".join(ch if ch.isalnum() else "_" for ch in cleaned).strip("_")
 
 
+def clean_ids(values: pd.Series) -> pd.Series:
+    """Employee IDs as text; Excel turns 101 into 101.0 when the column has blanks."""
+    ids = values.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
+    return ids.mask(ids == "")
+
+
+def parse_datetimes(values: pd.Series) -> pd.Series:
+    """ISO or Vietnamese day-first (d/M/yyyy). Unparseable values become NaT."""
+    text = values.astype("string").str.strip()
+    day_first = text.str.match(r"\d{1,2}[/-]\d{1,2}[/-]\d{4}").fillna(False).astype(bool)
+    out = pd.Series(pd.NaT, index=values.index, dtype="datetime64[us]")
+    for mask, dayfirst in ((day_first, True), (~day_first, False)):
+        if mask.any():
+            out[mask] = pd.to_datetime(text[mask], errors="coerce", dayfirst=dayfirst, format="mixed")
+    return out
+
+
+def normalize_punch_type(values: pd.Series) -> pd.Series:
+    """Map device codes to IN/OUT. Numeric states follow ZKTeco / Paradise HR: 0 = in, 1 = out."""
+    codes = values.astype(str).str.strip().str.upper().str.replace(r"\.0$", "", regex=True)
+    ins = ["CHECKIN", "CHECK_IN", "CHECK-IN", "C/IN", "VÀO", "VAO", "I", "0"]
+    outs = ["CHECKOUT", "CHECK_OUT", "CHECK-OUT", "C/OUT", "RA", "O", "1"]
+    return codes.replace({**{c: "IN" for c in ins}, **{c: "OUT" for c in outs}})
+
+
+def parse_year_month(values: pd.Series) -> pd.Series:
+    """Payroll period as YYYY-MM from 2026-09, 09/2026, or a full date."""
+    text = values.astype("string").str.strip()
+    out = text.str.replace(r"^(\d{1,2})[/-](\d{4})$", lambda m: f"{m[2]}-{int(m[1]):02d}", regex=True)
+    full_date = ~out.str.fullmatch(r"\d{4}-\d{2}").fillna(False).astype(bool)
+    has_year = text.str.contains(r"\d{4}").fillna(False).astype(bool)  # "September" alone is not a period
+    out[full_date] = parse_datetimes(text[full_date].where(has_year[full_date])).dt.strftime("%Y-%m")
+    bad = out.isna() | ~out.str.fullmatch(r"\d{4}-(0[1-9]|1[0-2])").fillna(False).astype(bool)
+    if bad.any():
+        raise ValueError(f"Unreadable payroll month(s): {text[bad].head(3).tolist()}. Use YYYY-MM or MM/YYYY.")
+    return out
+
+
+def parse_numbers(values: pd.Series, label: str, money: bool = False, required: bool = False) -> pd.Series:
+    """Numbers with VN/US formatting. Bad text is rejected, never silently zero. Blank = 0 unless required."""
+    if pd.api.types.is_numeric_dtype(values):
+        numbers = values.astype(float)
+        blank = numbers.isna()
+    else:
+        text = values.astype("string").str.strip().str.replace(r"(?i)\s|vnd|vnđ|đ|₫", "", regex=True)
+        blank = text.isna() | text.isin(["", "-"])
+        if money:  # 14,560,000 and 14.560.000 are thousands separators
+            us = text.str.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?").fillna(False).astype(bool)
+            vn = text.str.fullmatch(r"-?\d{1,3}(\.\d{3})+(,\d+)?").fillna(False).astype(bool)
+            text[us] = text[us].str.replace(",", "")
+            text[vn] = text[vn].str.replace(".", "").str.replace(",", ".")
+        text = text.str.replace(r"^(-?\d+),(\d{1,2})$", r"\1.\2", regex=True)  # decimal comma
+        numbers = pd.to_numeric(text.mask(blank), errors="coerce").astype(float)
+    bad = numbers.isna() & (~blank | required)
+    if bad.any():
+        raise ValueError(f"Missing or unreadable {label}: {int(bad.sum())} row(s), e.g. {values[bad].head(3).tolist()}.")
+    return numbers.fillna(0.0)
+
+
 def map_columns_generic(df: pd.DataFrame, schema: dict[str, list[str]]) -> tuple[pd.DataFrame, dict[str, str | None]]:
     """Auto-map incoming DataFrame columns to canonical schema using exact, alias, and fuzzy matching."""
     norm_to_raw = {_norm_ascii(c): c for c in df.columns}
     mapping: dict[str, str | None] = {}
     used: set[str] = set()
 
+    # Pass 1: exact names and aliases for every field, so fuzzy matching can never steal another field's column.
     for canonical, aliases in schema.items():
-        if canonical in norm_to_raw and norm_to_raw[canonical] not in used:
-            mapping[canonical] = norm_to_raw[canonical]
-            used.add(norm_to_raw[canonical])
-            continue
-
-        matched = None
-        for alias in aliases:
+        mapping[canonical] = None
+        for alias in [canonical, *aliases]:
             a_norm = _norm_ascii(alias)
             if a_norm in norm_to_raw and norm_to_raw[a_norm] not in used:
-                matched = norm_to_raw[a_norm]
+                mapping[canonical] = norm_to_raw[a_norm]
+                used.add(norm_to_raw[a_norm])
                 break
 
-        if matched is None:
-            best_score = 0.0
-            for norm, raw in norm_to_raw.items():
-                if raw in used:
-                    continue
-                score = max(SequenceMatcher(None, norm, _norm_ascii(a)).ratio() for a in aliases)
-                if score > best_score and score >= 0.65:
-                    best_score = score
-                    matched = raw
-
+    # Pass 2: fuzzy match what is still missing.
+    for canonical, aliases in schema.items():
+        if mapping[canonical]:
+            continue
+        matched = None
+        best_score = 0.0
+        for norm, raw in norm_to_raw.items():
+            if raw in used:
+                continue
+            score = max(SequenceMatcher(None, norm, _norm_ascii(a)).ratio() for a in aliases)
+            if score > best_score and score >= 0.65:
+                best_score = score
+                matched = raw
         mapping[canonical] = matched
         if matched:
             used.add(matched)
@@ -107,7 +166,8 @@ def normalize_employees_df(
     default_shift: str = "ADMIN",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     df, mapping = map_columns_generic(raw_df, EMPLOYEE_SCHEMA)
-    df["employee_id"] = df["employee_id"].astype(str).str.strip()
+    df["employee_id"] = clean_ids(df["employee_id"])
+    df = df[df["employee_id"].notna()].copy()
     df["full_name"] = df["full_name"].fillna(df["employee_id"]).astype(str).str.strip()
     df["department"] = df["department"].fillna("General").astype(str).str.strip()
     df["home_site"] = df["home_site"].fillna("OFFICE_Q1").astype(str).str.strip()
@@ -133,7 +193,10 @@ def normalize_employees_df(
     )
     df["shift_code"] = shift_norm.where(shift_norm.isin(["ADMIN", "DAY_SHIFT", "NIGHT_SHIFT"]), default_shift)
     df["standard_work_days"] = pd.to_numeric(df["standard_work_days"], errors="coerce").fillna(default_std_days).astype(int)
-    df["base_salary_vnd"] = pd.to_numeric(df["base_salary_vnd"], errors="coerce").fillna(15_000_000).astype(float).round(0).astype(int)
+    salary = parse_numbers(df["base_salary_vnd"], "base salary", money=True, required=True)
+    if (salary <= 0).any():
+        raise ValueError("Base salary must be greater than 0 for every employee.")
+    df["base_salary_vnd"] = salary.round(0).astype(int)
     df["hourly_rate_vnd"] = (df["base_salary_vnd"] / (df["standard_work_days"] * 8.0)).round(2)
 
     shift_hours = {
@@ -163,39 +226,9 @@ def normalize_employees_df(
 
 def normalize_attendance_df(raw_df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     df, mapping = map_columns_generic(raw_df, ATTENDANCE_SCHEMA)
-    # Keep actual NaNs as None for employee_id so quarantine catches them
-    df["employee_id"] = df["employee_id"].where(df["employee_id"].notna(), None)
-    df.loc[df["employee_id"].notna(), "employee_id"] = df.loc[df["employee_id"].notna(), "employee_id"].astype(str).str.strip()
-
-    raw_ts = df["punch_time"].astype(str).str.strip()
-    uses_vn_slash = raw_ts.str.contains(r"^\d{2}/\d{2}/\d{4}", regex=True, na=False).any()
-    df["punch_time"] = pd.to_datetime(df["punch_time"], errors="coerce", dayfirst=uses_vn_slash, format="mixed")
-
-    df["punch_type"] = (
-        df["punch_type"]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-        .replace(
-            {
-                "CHECKIN": "IN",
-                "CHECK_IN": "IN",
-                "CHECK-IN": "IN",
-                "C/IN": "IN",
-                "VÀO": "IN",
-                "VAO": "IN",
-                "I": "IN",
-                "1": "IN",
-                "CHECKOUT": "OUT",
-                "CHECK_OUT": "OUT",
-                "CHECK-OUT": "OUT",
-                "C/OUT": "OUT",
-                "RA": "OUT",
-                "O": "OUT",
-                "0": "OUT",
-            }
-        )
-    )
+    df["employee_id"] = clean_ids(df["employee_id"])  # blanks stay null so quarantine catches them
+    df["punch_time"] = parse_datetimes(df["punch_time"])
+    df["punch_type"] = normalize_punch_type(df["punch_type"])
     df["site"] = df["site"].fillna("OFFICE_Q1").astype(str).str.strip()
     df["device_id"] = df["device_id"].fillna("DEVICE_01").astype(str).str.strip()
     df["log_id"] = range(1, len(df) + 1)
@@ -204,16 +237,13 @@ def normalize_attendance_df(raw_df: pd.DataFrame) -> tuple[pd.DataFrame, dict[st
 
 def normalize_payroll_df(raw_df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     df, mapping = map_columns_generic(raw_df, PAYROLL_SCHEMA)
-    df["employee_id"] = df["employee_id"].astype(str).str.strip()
-    df["year_month"] = df["year_month"].astype(str).str.strip().str.slice(0, 7)
-    for col in (
-        "reported_work_days",
-        "reported_ot_hours",
-        "paid_night_allowance_vnd",
-        "paid_ot_pay_vnd",
-        "paid_gross_vnd",
-    ):
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(float)
+    df["employee_id"] = clean_ids(df["employee_id"])
+    df = df[df["employee_id"].notna()].copy()
+    df["year_month"] = parse_year_month(df["year_month"])
+    for col in ("reported_work_days", "reported_ot_hours"):
+        df[col] = parse_numbers(df[col], col)
+    for col in ("paid_night_allowance_vnd", "paid_ot_pay_vnd", "paid_gross_vnd"):
+        df[col] = parse_numbers(df[col], col, money=True, required=col == "paid_gross_vnd")
     cols = [
         "employee_id",
         "year_month",
@@ -230,10 +260,8 @@ def normalize_approved_requests_df(raw_df: pd.DataFrame | None) -> pd.DataFrame:
     if raw_df is None or raw_df.empty:
         return pd.DataFrame(columns=["employee_id", "work_date", "approved_ot_hours", "leave_type"])
     df, _ = map_columns_generic(raw_df, APPROVED_REQUEST_SCHEMA)
-    df["employee_id"] = df["employee_id"].astype(str).str.strip()
-    raw_dt = df["work_date"].astype(str).str.strip()
-    uses_vn = raw_dt.str.contains(r"^\d{2}/\d{2}/\d{4}", regex=True, na=False).any()
-    df["work_date"] = pd.to_datetime(df["work_date"], errors="coerce", dayfirst=uses_vn, format="mixed").dt.date
-    df["approved_ot_hours"] = pd.to_numeric(df["approved_ot_hours"], errors="coerce").fillna(0.0)
+    df["employee_id"] = clean_ids(df["employee_id"])
+    df["work_date"] = parse_datetimes(df["work_date"]).dt.date
+    df["approved_ot_hours"] = parse_numbers(df["approved_ot_hours"], "approved OT hours")
     df["leave_type"] = df["leave_type"].astype(object).fillna("").astype(str).str.strip()
     return df[["employee_id", "work_date", "approved_ot_hours", "leave_type"]].dropna(subset=["work_date"])

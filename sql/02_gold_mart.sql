@@ -49,6 +49,30 @@ WITH att_monthly AS (
     FROM silver_daily_attendance
     GROUP BY employee_id, year_month
 ),
+-- Paid days without work: public holidays (Art. 112) + approved paid leave (Art. 113/115).
+-- shortcut: no half-day leave and no substitute day for a holiday on a rest day; add when clients need it.
+off_dates AS (
+    SELECT e.employee_id, CAST(h.holiday_date AS DATE) AS off_date
+    FROM bronze_employees e CROSS JOIN bronze_vn_holidays h
+    UNION
+    SELECT employee_id, work_date AS off_date
+    FROM bronze_approved_leave
+    WHERE REGEXP_MATCHES(LOWER(leave_type), 'annual|ph[eé]p|^al$|^paid')
+      AND NOT REGEXP_MATCHES(LOWER(leave_type), 'unpaid|kh[oô]ng')
+),
+paid_off AS (
+    SELECT
+        o.employee_id,
+        STRFTIME(o.off_date, '%Y-%m') AS year_month,
+        SUM(1.0 - COALESCE(d.worked_day, 0.0)) AS paid_off_days
+    FROM off_dates o
+    INNER JOIN bronze_employees e ON o.employee_id = e.employee_id
+    LEFT JOIN silver_daily_attendance d
+        ON o.employee_id = d.employee_id AND o.off_date = CAST(d.work_date AS DATE)
+    WHERE DAYNAME(o.off_date) <> 'Sunday'
+      AND NOT (e.standard_work_days <= 22 AND DAYNAME(o.off_date) = 'Saturday')
+    GROUP BY o.employee_id, STRFTIME(o.off_date, '%Y-%m')
+),
 calc AS (
     SELECT
         p.employee_id,
@@ -60,6 +84,7 @@ calc AS (
         p.year_month,
         e.base_salary_vnd,
         COALESCE(a.calc_work_days, 0.0) AS calc_work_days,
+        COALESCE(o.paid_off_days, 0.0) AS paid_off_days,
         COALESCE(a.calc_ot_hours, 0.0) AS calc_ot_hours,
         COALESCE(a.weekday_ot_150_hours, 0.0) AS weekday_ot_150_hours,
         COALESCE(a.sunday_ot_200_hours, 0.0) AS sunday_ot_200_hours,
@@ -76,7 +101,7 @@ calc AS (
         COALESCE(a.calc_expected_ot_pay_vnd, 0.0) AS calc_expected_ot_pay_vnd,
         p.paid_ot_pay_vnd,
         ROUND(
-            (e.base_salary_vnd * (COALESCE(a.calc_work_days, 0.0) / NULLIF(e.standard_work_days, 0)))
+            (e.base_salary_vnd * ((COALESCE(a.calc_work_days, 0.0) + COALESCE(o.paid_off_days, 0.0)) / NULLIF(e.standard_work_days, 0)))
             + COALESCE(a.calc_expected_ot_pay_vnd, 0.0)
             + COALESCE(a.calc_expected_night_allow_vnd, 0.0)
             - ((COALESCE(a.calc_late_minutes, 0) / 60.0) * e.hourly_rate_vnd),
@@ -86,6 +111,7 @@ calc AS (
     FROM bronze_payroll p
     INNER JOIN bronze_employees e ON p.employee_id = e.employee_id
     LEFT JOIN att_monthly a ON p.employee_id = a.employee_id AND p.year_month = a.year_month
+    LEFT JOIN paid_off o ON p.employee_id = o.employee_id AND p.year_month = o.year_month
 )
 SELECT
     *,

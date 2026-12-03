@@ -25,9 +25,11 @@ from src.etl.client_onboarding import (
     get_tenant_paths,
     list_tenants,
     onboard_and_audit_client,
+    owner_prefix,
     parse_multisheet_excel,
     purge_tenant_workspace,
     read_tabular_bytes,
+    sanitize_tenant_id,
 )
 from src.etl.connectors import CONNECTOR_PRESETS
 from src.etl.pipeline import (
@@ -79,7 +81,7 @@ def load_marts(workspace_key: str) -> dict[str, pd.DataFrame]:
         needs_rebuild = not all(p.exists() for p in required)
         if not needs_rebuild:
             pay_cols = pd.read_parquet(g_dir / "gold_monthly_payroll_audit.parquet").columns
-            if "ot_pay_variance_vnd" not in pay_cols:
+            if "paid_off_days" not in pay_cols:
                 needs_rebuild = True
         if needs_rebuild:
             run_full_pipeline(employees=500, months=6, seed=42)
@@ -129,6 +131,9 @@ def main() -> None:
     auth_user = st.session_state.get("auth_user")
 
     st.sidebar.header("👤 Account & Plan")
+    if billing.is_misconfigured:
+        st.sidebar.error("Hệ thống tài khoản chưa cấu hình đủ (thiếu `SUPABASE_SERVICE_ROLE_KEY`). Tạm thời chỉ dùng được Demo.")
+        auth_user = None
     if auth_user:
         ent = billing.get_entitlement(auth_user["user_id"])
         plan_spec: PlanSpec = ent["spec"]
@@ -154,21 +159,23 @@ def main() -> None:
         }
         plan_spec = ent["spec"]
         st.sidebar.caption(f"Chế độ khách (**Free**) • Backend: `{billing.backend_label}`")
-        with st.sidebar.expander("🔐 Đăng nhập / Đăng ký (Dùng thử Free & Nâng cấp Pro)", expanded=False):
-            auth_mode = st.radio("Mode", ["Đăng nhập", "Đăng ký mới"], horizontal=True, label_visibility="collapsed")
-            email_in = st.text_input("Email", key="auth_email", placeholder="hr@company.vn")
-            pw_in = st.text_input("Mật khẩu (>=6 ký tự)", type="password", key="auth_pw")
-            if st.button("Tiếp tục", type="primary", use_container_width=True, key="auth_submit"):
-                try:
-                    user = billing.sign_in(email_in, pw_in) if auth_mode == "Đăng nhập" else billing.sign_up(email_in, pw_in)
-                    st.session_state["auth_user"] = user
-                    st.rerun()
-                except ValueError as auth_err:
-                    st.error(str(auth_err))
+        if not billing.is_misconfigured:
+            with st.sidebar.expander("🔐 Đăng nhập / Đăng ký (Dùng thử Free & Nâng cấp Pro)", expanded=False):
+                auth_mode = st.radio("Mode", ["Đăng nhập", "Đăng ký mới"], horizontal=True, label_visibility="collapsed")
+                email_in = st.text_input("Email", key="auth_email", placeholder="hr@company.vn")
+                pw_in = st.text_input("Mật khẩu (>=6 ký tự)", type="password", key="auth_pw")
+                if st.button("Tiếp tục", type="primary", use_container_width=True, key="auth_submit"):
+                    try:
+                        user = billing.sign_in(email_in, pw_in) if auth_mode == "Đăng nhập" else billing.sign_up(email_in, pw_in)
+                        st.session_state["auth_user"] = user
+                        st.rerun()
+                    except ValueError as auth_err:
+                        st.error(str(auth_err))
 
     st.sidebar.divider()
     st.sidebar.header("🏢 Active Workspace")
-    tenants = list_tenants()
+    my_prefix = owner_prefix(auth_user["user_id"]) if auth_user else ""
+    tenants = [t for t in list_tenants() if my_prefix and t.startswith(my_prefix)]
     ws_options = ["demo"] + tenants
     default_ws = st.session_state.get("active_workspace", "demo")
     if default_ws not in ws_options:
@@ -178,13 +185,13 @@ def main() -> None:
         "Data Mode",
         ws_options,
         index=ws_options.index(default_ws),
-        format_func=lambda x: "🧪 Synthetic Demo (500 NV)" if x == "demo" else f"🏢 Client Tenant: {x}",
+        format_func=lambda x: "🧪 Synthetic Demo (500 NV)" if x == "demo" else f"🏢 Client Tenant: {x.removeprefix(my_prefix)}",
     )
     st.session_state["active_workspace"] = active_ws
     ws_paths = _resolve_workspace(active_ws)
 
     if active_ws != "demo":
-        st.sidebar.success(f"Auditing isolated client tenant **`{active_ws}`**")
+        st.sidebar.success(f"Auditing isolated client tenant **`{active_ws.removeprefix(my_prefix)}`**")
 
     with st.spinner("Loading Gold analytics marts..."):
         data = load_marts(active_ws)
@@ -354,7 +361,7 @@ def main() -> None:
                                     st.info("ℹ️ Gói Free tạm bỏ qua sheet `Approved_OT_Leave` (mở khóa ở gói Pro 299k/tháng).")
                                 with st.spinner(f"Running {CONNECTOR_PRESETS[preset_key]} -> DuckDB -> ML Audit..."):
                                     summary = onboard_and_audit_client(
-                                        tenant_id=tenant_input,
+                                        tenant_id=my_prefix + sanitize_tenant_id(tenant_input),
                                         raw_employees=sheets["employees"],
                                         raw_attendance=sheets["attendance"],
                                         raw_payroll=sheets["payroll"],
@@ -393,7 +400,7 @@ def main() -> None:
                                 app_df = read_tabular_bytes(app_up.getvalue(), app_up.name) if (app_up and plan_spec.can_use_approved_ot) else None
                                 with st.spinner("Normalizing columns, applying PII gate & running DuckDB + ML audit..."):
                                     summary = onboard_and_audit_client(
-                                        tenant_id=tenant_input,
+                                        tenant_id=my_prefix + sanitize_tenant_id(tenant_input),
                                         raw_employees=emp_df,
                                         raw_attendance=att_df,
                                         raw_payroll=pay_df,
@@ -988,7 +995,9 @@ def main() -> None:
             )
 
         st.divider()
-        if not auth_user:
+        if not billing.checkout_enabled:
+            st.info("Thanh toán trực tuyến chưa mở. Vui lòng quay lại sau.")
+        elif not auth_user:
             st.info("🔐 Vui lòng **Đăng nhập hoặc Đăng ký tài khoản** ở Sidebar bên trái để tạo mã VietQR nâng cấp gói cho tài khoản của anh.")
         else:
             c_ord1, c_ord2 = st.columns([1, 1.3])
@@ -1000,8 +1009,10 @@ def main() -> None:
                     format_func=lambda p: f"{PLANS[p].display_name} — {PLANS[p].monthly_price_vnd:,}đ / 30 ngày",
                 )
                 if st.button("⚡ Tạo mã VietQR thanh toán", type="primary", use_container_width=True):
-                    order = billing.create_order(auth_user["user_id"], chosen_plan)
-                    st.session_state["active_order"] = order
+                    try:
+                        st.session_state["active_order"] = billing.create_order(auth_user["user_id"], chosen_plan)
+                    except ValueError as order_err:
+                        st.error(str(order_err))
 
             with c_ord2:
                 active_order = st.session_state.get("active_order")
@@ -1028,8 +1039,8 @@ def main() -> None:
                             else:
                                 st.warning(rec.get("message") or f"Trạng thái: {rec.get('status')}")
 
-                        # Only exposed in Local Sandbox mode (never in live Supabase production!)
-                        if not billing.is_supabase_live:
+                        # Only with BILLING_SANDBOX=1 and no Supabase
+                        if billing.is_sandbox:
                             if st.button("🧪 [Dev Sandbox] Giả lập SePay Webhook thành công", use_container_width=True):
                                 sim_res = billing.confirm_payment_idempotent(
                                     order_code=active_order["order_code"],

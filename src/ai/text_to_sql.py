@@ -22,7 +22,7 @@ Available DuckDB read-only views (from Gold & Silver Parquet marts) & Join Keys:
    -- anomaly_type values: impossible_punch, phantom_ot, missing_punch, chronic_lateness, payroll_mismatch, ot_multiplier_error, night_shift_leakage, legal_ot_cap_breach
 2. gold_daily_kpi(employee_id, full_name, department, home_site, shift_code, standard_work_days, hourly_rate_vnd, work_date, year_month, day_of_week, day_type, ot_multiplier, first_in, last_out, punch_count, distinct_sites, is_missing_punch, has_impossible_punch, late_minutes, worked_hours, ot_hours, night_regular_hours, night_ot_hours, day_ot_hours, worked_day, calc_daily_night_allow_vnd, calc_daily_ot_pay_vnd, emp_avg_ot, emp_std_ot, emp_avg_late, emp_severe_late_days, ot_zscore)
    -- shift_code: ADMIN, DAY_SHIFT, NIGHT_SHIFT (overnight 22:00-06:00); day_type: WEEKDAY (1.5x), WEEKLY_REST (2.0x), HOLIDAY (3.0x)
-3. gold_monthly_payroll_audit(employee_id, full_name, department, home_site, shift_code, standard_work_days, year_month, base_salary_vnd, calc_work_days, calc_ot_hours, weekday_ot_150_hours, sunday_ot_200_hours, holiday_ot_300_hours, calc_night_regular_hours, calc_night_ot_hours, calc_late_minutes, missing_punch_days, impossible_punch_days, reported_work_days, reported_ot_hours, calc_expected_night_allow_vnd, paid_night_allowance_vnd, calc_expected_ot_pay_vnd, paid_ot_pay_vnd, calc_expected_gross_vnd, paid_gross_vnd, ot_pay_variance_vnd, night_allowance_variance_vnd, payroll_variance_vnd, payroll_variance_pct)
+3. gold_monthly_payroll_audit(employee_id, full_name, department, home_site, shift_code, standard_work_days, year_month, base_salary_vnd, calc_work_days, paid_off_days, calc_ot_hours, weekday_ot_150_hours, sunday_ot_200_hours, holiday_ot_300_hours, calc_night_regular_hours, calc_night_ot_hours, calc_late_minutes, missing_punch_days, impossible_punch_days, reported_work_days, reported_ot_hours, calc_expected_night_allow_vnd, paid_night_allowance_vnd, calc_expected_ot_pay_vnd, paid_ot_pay_vnd, calc_expected_gross_vnd, paid_gross_vnd, ot_pay_variance_vnd, night_allowance_variance_vnd, payroll_variance_vnd, payroll_variance_pct)
 4. dim_employee_scd2(employee_id, full_name, department, home_site, base_salary_vnd, hourly_rate_vnd, effective_from, effective_to, is_current, version_num, change_reason)
 5. gold_data_quality_summary(total_raw_logs, quarantined_rows, duplicate_rows_removed, clean_valid_logs, clean_rate_pct, total_daily_records, total_payroll_records)
 6. silver_quarantine_logs(log_id, employee_id, punch_time, punch_type, site, device_id, reject_reason)
@@ -365,7 +365,9 @@ def run_safe_sql(
         }
         for name, path in views.items():
             if path.exists():
-                con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet('{path.as_posix()}')")
+                con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_parquet('{path.as_posix()}')")
+        # Data is loaded; user SQL must not reach any file (e.g. FROM '<other tenant>.parquet').
+        con.execute("SET enable_external_access=false")
         df = con.execute(safe_sql).fetchdf()
         return safe_sql, df
     finally:

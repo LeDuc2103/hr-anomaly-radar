@@ -5,13 +5,17 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import duckdb
 import httpx
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+from src.ai.text_to_sql import run_safe_sql
 from src.api.main import app
-from src.billing.sepay import build_vietqr_url
+from src.billing.sepay import ORDER_CODE_RE, build_vietqr_url
 from src.billing.store import BillingStore
+from src.etl.client_onboarding import owner_prefix, sanitize_tenant_id
 
 
 def test_auth_paywall_quotas_and_vietqr_idempotency(tmp_path: Path) -> None:
@@ -133,3 +137,67 @@ def test_supabase_sign_up_requires_email_confirmation(monkeypatch: pytest.Monkey
     store = BillingStore(supabase_url="https://x.supabase.co", supabase_anon_key="anon", supabase_service_key="")
     with pytest.raises(ValueError, match="confirm your email"):
         store.sign_up("new@sme.vn", "secret123")
+
+
+def _local_store(tmp_path: Path) -> BillingStore:
+    return BillingStore(supabase_url="", supabase_anon_key="", supabase_service_key="", local_db_path=tmp_path / "b.duckdb")
+
+
+def test_checkout_needs_config_or_explicit_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BILLING_SANDBOX", raising=False)
+    store = _local_store(tmp_path)
+    assert not store.is_sandbox and not store.checkout_enabled
+    monkeypatch.setenv("BILLING_SANDBOX", "1")
+    assert store.is_sandbox and store.checkout_enabled
+
+
+def test_paid_days_are_never_converted_between_plans(tmp_path: Path) -> None:
+    store = _local_store(tmp_path)
+    uid = store.sign_up("a@b.vn", "secret123")["user_id"]
+    pro = store.create_order(uid, "pro")
+    business = store.create_order(uid, "business")  # both created while still free
+    assert store.confirm_payment_idempotent(pro["order_code"], "t1", 299_000)["ok"]
+    before = store.get_entitlement(uid)["plan_expires_at"]
+
+    res = store.confirm_payment_idempotent(business["order_code"], "t2", 1_990_000)
+    assert res["status"] == "plan_conflict"
+    after = store.get_entitlement(uid)
+    assert (after["plan"], after["plan_expires_at"]) == ("pro", before)
+    with pytest.raises(ValueError):
+        store.create_order(uid, "business")
+    assert store.create_order(uid, "pro")  # renewal still allowed
+
+
+def test_order_code_found_in_glued_bank_memo() -> None:
+    for memo in ("ThanhtoanHRR9F2A1C8E4B", "HRR9F2A1C8E4BFT26337", "CT hrr9f2a1c8e4b chuyen tien"):
+        assert ORDER_CODE_RE.search(memo).group(1).upper() == "HRR9F2A1C8E4B"
+
+
+def test_missing_service_key_fails_loudly() -> None:
+    store = BillingStore(supabase_url="https://x.supabase.co", supabase_anon_key="anon", supabase_service_key="")
+    assert store.is_misconfigured and not store.checkout_enabled
+    with pytest.raises(RuntimeError, match="SERVICE_ROLE"):
+        store.record_usage("u", "ai_query")
+
+
+def test_failed_usage_write_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    resp = httpx.Response(401, request=httpx.Request("POST", "https://x.supabase.co"))
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **k: resp)
+    store = BillingStore(supabase_url="https://x.supabase.co", supabase_anon_key="anon", supabase_service_key="svc")
+    with pytest.raises(httpx.HTTPStatusError):
+        store.record_usage("u", "ai_query")
+
+
+def test_owner_prefix_separates_accounts_and_fits_tenant_id() -> None:
+    a, b = owner_prefix("user-a"), owner_prefix("user-b")
+    assert a != b
+    assert sanitize_tenant_id(a + "x" * 80).startswith(a)
+
+
+def test_user_sql_cannot_read_files_by_path(tmp_path: Path) -> None:
+    other = tmp_path / "other.parquet"
+    pd.DataFrame({"secret": [1]}).to_parquet(other)
+    pd.DataFrame({"mine": [2]}).to_parquet(tmp_path / "gold_anomalies.parquet")
+    assert run_safe_sql("SELECT mine FROM gold_anomalies", gold_dir=tmp_path, silver_dir=tmp_path)[1]["mine"][0] == 2
+    with pytest.raises(duckdb.PermissionException):
+        run_safe_sql(f"SELECT * FROM '{other.as_posix()}'", gold_dir=tmp_path, silver_dir=tmp_path)

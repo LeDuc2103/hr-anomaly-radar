@@ -7,6 +7,8 @@ from typing import Any
 
 import pandas as pd
 
+from src.etl.connectors import clean_ids, normalize_punch_type, parse_datetimes
+
 EXPECTED_SCHEMA: dict[str, list[str]] = {
     "employee_id": [
         "employee_id",
@@ -153,35 +155,9 @@ def apply_schema_mapping(df: pd.DataFrame, mapping: dict[str, str | None]) -> pd
         if col not in cleaned.columns:
             cleaned[col] = None
 
-    raw_ts = cleaned["punch_time"].astype(str).str.strip()
-    uses_vn_slash = raw_ts.str.contains(r"^\d{2}/\d{2}/\d{4}", regex=True, na=False).any()
-    cleaned["punch_time"] = pd.to_datetime(cleaned["punch_time"], errors="coerce", dayfirst=uses_vn_slash, format="mixed")
-
-    cleaned["punch_type"] = (
-        cleaned["punch_type"]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-        .replace(
-            {
-                "CHECKIN": "IN",
-                "CHECK_IN": "IN",
-                "CHECK-IN": "IN",
-                "C/IN": "IN",
-                "VÀO": "IN",
-                "VAO": "IN",
-                "I": "IN",
-                "1": "IN",
-                "CHECKOUT": "OUT",
-                "CHECK_OUT": "OUT",
-                "CHECK-OUT": "OUT",
-                "C/OUT": "OUT",
-                "RA": "OUT",
-                "O": "OUT",
-                "0": "OUT",
-            }
-        )
-    )
+    cleaned["employee_id"] = clean_ids(cleaned["employee_id"])
+    cleaned["punch_time"] = parse_datetimes(cleaned["punch_time"])
+    cleaned["punch_type"] = normalize_punch_type(cleaned["punch_type"])
     return cleaned[["employee_id", "punch_time", "punch_type", "site", "device_id"]]
 
 

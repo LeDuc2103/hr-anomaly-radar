@@ -3,6 +3,14 @@
 All notable changes to **HR Attendance & Payroll Anomaly Radar** are documented in this file (Keep a Changelog format).
 
 ## [1.1.0] - 2026-12-01
+### Fixed before release (2026-12-03, audit items 3–8) — behaviour changes
+- API requires a key; import rejects unreadable money/salary/month values; numeric punch state `0` is now IN.
+- Expected gross includes paid holidays and approved paid leave; alert ids are stable hashes.
+
+### Fixed before release (2026-12-03, second pass)
+- Dashboard workspaces belong to one account; SQL tab can no longer read files by path.
+- No checkout or simulated payment on an unconfigured deploy; no cross-plan day conversion; more tolerant order-code matching; billing write errors are no longer silent.
+
 ### Security (fixed before release, 2026-12-03)
 - `confirm_sepay_payment()` is executable by `service_role` only; Supabase sign-up respects email confirmation; webhook `Apikey` scheme is case-insensitive.
 
